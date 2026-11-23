@@ -1,9 +1,9 @@
 {
  "source": "ekitan.com (JAL filter)",
- "fetched_at": "2026-11-16",
- "date_from": "2026-11-15",
- "date_to": "2027-04-13",
- "flights": 138904,
+ "fetched_at": "2026-11-23",
+ "date_from": "2026-11-22",
+ "date_to": "2027-04-20",
+ "flights": 138695,
  "airports": 65,
  "airport_names": {
   "AKJ": "旭川",
