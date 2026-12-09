@@ -30,8 +30,11 @@ def city(code: str) -> str:
     return f"{NAMES.get(code, code)} ({code})"
 
 
-def jal_url(o, d, dt: date) -> str:
-    return f"https://www.jal.co.jp/jp/ja/dom/booking/?dep={o}&arr={d}&date={dt.strftime('%Y%m%d')}"
+JAL_DOM_TOP = "https://www.jal.co.jp/jp/ja/dom/"   # JAL 国内線トップ (予約検索フォーム)
+
+
+def jal_url(o=None, d=None, dt: date | None = None) -> str:
+    return JAL_DOM_TOP
 
 
 def google_url(o, d, dt: date) -> str:
@@ -135,7 +138,7 @@ def calendar_html(sched: dict, sel: date) -> str:
                     dlab = f"{x.month}/{x.day}"
                 else:
                     dlab = str(x.day)
-                tds += (f"<td style='background:{bg};border:{border};border-radius:6px;padding:3px 2px;text-align:center;vertical-align:top'>"
+                tds += (f"<td data-date='{k}' style='cursor:pointer;background:{bg};border:{border};border-radius:6px;padding:3px 2px;text-align:center;vertical-align:top'>"
                         f"<div style='font-size:.62rem;color:{dcol if bg != '#0f6e78' else '#fff'}'>{dlab}</div>"
                         f"<div style='font-size:.74rem;font-weight:700;color:{col};white-space:nowrap'>{txt}</div></td>")
             x += timedelta(days=1)
@@ -146,6 +149,44 @@ def calendar_html(sched: dict, sel: date) -> str:
               "<span style='border:2px solid #e67e22;padding:0 6px;border-radius:4px'>選択日</span> ・ k=千円</div>")
     return (f"<table style='width:100%;table-layout:fixed;border-collapse:separate;border-spacing:3px'>"
             f"<tr>{head}</tr>{rows_html}</table>{legend}")
+
+
+CAL_JS = """
+export default function(component) {
+  const { data, setTriggerValue, parentElement } = component;
+  let box = parentElement.querySelector('.fare-cal');
+  if (!box) { box = document.createElement('div'); box.className = 'fare-cal'; parentElement.appendChild(box); }
+  box.innerHTML = data;
+  box.querySelectorAll('td[data-date]').forEach((td) => {
+    td.onclick = () => setTriggerValue('picked', td.getAttribute('data-date'));
+  });
+}
+"""
+CAL_CSS = """
+.fare-cal { font-family: inherit; }
+.fare-cal td[data-date]:hover { filter: brightness(.94); }
+"""
+try:
+    _fare_calendar = st.components.v2.component("fare_calendar", js=CAL_JS, css=CAL_CSS)
+except Exception:  # 古い Streamlit では静的表示
+    _fare_calendar = None
+
+
+def _on_pick(i: int):
+    v = st.session_state.get(f"cal_{i}")
+    picked = getattr(v, "picked", None)
+    if picked is None and isinstance(v, dict):
+        picked = v.get("picked")
+    if picked:
+        st.session_state.setdefault("r_sel", {})[i] = picked
+
+
+def fare_calendar(sched: dict, sel: date, i: int):
+    html = calendar_html(sched, sel)
+    if _fare_calendar is None:
+        st.markdown(html, unsafe_allow_html=True)
+        return
+    _fare_calendar(data=html, key=f"cal_{i}", on_picked_change=lambda: _on_pick(i))
 
 
 def choice(label, options, fmt, key, default=None, help=None):
@@ -384,7 +425,7 @@ with tab_search:
                                  "JAL": jal_url(s.origin, s.destination, s.flight_date),
                                  "Google": google_url(s.origin, s.destination, s.flight_date)} for j, s in enumerate(r.segments)]
                         st.dataframe(pd.DataFrame(rows), width='stretch', hide_index=True,
-                                     column_config={"JAL": st.column_config.LinkColumn("JAL", display_text="JALで確認"),
+                                     column_config={"JAL": st.column_config.LinkColumn("JAL", display_text="JAL予約"),
                                                     "Google": st.column_config.LinkColumn("Google", display_text="Google")})
                         if any(getattr(s, "miles_est", False) for s in r.segments):
                             st.caption("※一部の区間マイルは推定値です")
@@ -442,16 +483,21 @@ with tab_route:
                 (lab, o, d, day, cached_schedule(o, d, day, min(cal_days, (rmax - day).days + 1), LIVE.get("fetched_at", "")))
                 for lab, o, d, day in legs]
         st.session_state["r_ctx"] = dict(fare=r_fare, cabin=r_cabin)
+        st.session_state["r_sel"] = {}
 
     res = st.session_state.get("r_result")
     if res:
         rc = st.session_state["r_ctx"]
+        sel_map = st.session_state.setdefault("r_sel", {})
         picks = []
-        for lab, o, d, day, sched in res:
+        for i, (lab, o, d, day0, sched) in enumerate(res):
+            sel_iso = sel_map.get(i, day0.isoformat())
+            if sel_iso not in sched:
+                sel_iso = day0.isoformat()
+            day = date.fromisoformat(sel_iso)
             miles, est = route_miles(o, d)
             fop1 = fop_per_segment(miles, rc["fare"], rc["cabin"])
-            st.markdown(f"<div style='font-size:1.15rem;font-weight:700;margin-top:8px'>{lab}　{NAMES.get(o, o)} → {NAMES.get(d, d)}"
-                        f"<span style='color:#666;font-size:.8rem;font-weight:500'>　{day.month}/{day.day}（{WD[day.weekday()]}）</span></div>",
+            st.markdown(f"<div style='font-size:1.15rem;font-weight:700;margin-top:10px'>{lab}　{NAMES.get(o, o)} → {NAMES.get(d, d)}</div>",
                         unsafe_allow_html=True)
             cal_low = [(k, min(p for p in (f.get("price") for f in v) if p)) for k, v in sched.items()
                        if any(f.get("price") for f in v)]
@@ -466,34 +512,38 @@ with tab_route:
                 ("LSP", f"{LSP_PER_SEGMENT}", "1搭乗", "#e6f2f3", "#0a4f56"),
                 ("期間の最安", f"¥{best[1]:,}" if best else "—", bsub, "#eef0fb", "#2b3a8a"),
             ]), unsafe_allow_html=True)
-            # --- その日の便 ---
+            # --- 最安カレンダー (日付をタップ → 下の便一覧がその日に切り替わる) ---
+            st.markdown(f"**{lab}の最安カレンダー**　<span style='color:#666;font-size:.8rem'>{day0.month}/{day0.day}から{len(sched)}日 ・ "
+                        f"<b>日付をタップするとその日の便を表示</b></span>", unsafe_allow_html=True)
+            fare_calendar(sched, day, i)
+            # --- 選択日の便 ---
             fl = sched.get(day.isoformat(), [])
+            st.markdown(f"<div style='font-weight:700;margin:6px 0 2px 0'>📅 {day.month}月{day.day}日（{WD[day.weekday()]}）の便</div>",
+                        unsafe_allow_html=True)
             if not fl:
                 st.info("この日は運航便がありません。")
-            else:
-                prices = [f["price"] for f in fl if f.get("price")]
-                low = min(prices) if prices and min(prices) != max(prices) else None  # 全便同額なら★なし
-                rows = [{"便名": ("★" if low and f.get("price") == low else "") + f["flight_no"],
-                         "時刻": f"{f['dep_time']}→{f['arr_time']}" + ("*" if f.get("tt_dep") or f.get("tt_arr") else ""),
-                         "参考運賃": f"¥{f['price']:,}" if f.get("price") else "—",
-                         "JAL": jal_url(o, d, day),
-                         "確認": STATUS_JP.get(f.get("status", ""), "未確認"),
-                         "駅探の時刻": (f"{f['tt_dep'] or f['dep_time']}→{f['tt_arr'] or f['arr_time']}"
-                                     if f.get("tt_dep") or f.get("tt_arr") else "")} for f in fl]
-                st.dataframe(pd.DataFrame(rows), width='stretch', hide_index=True,
-                             height=min(420, 40 + 35 * len(rows)),
-                             column_config={"JAL": st.column_config.LinkColumn("JAL", display_text="予約確認")})
-                picks.append((lab, low, miles, fop1))
-            # --- 最安カレンダー ---
-            st.markdown(f"**{lab}の最安カレンダー**（{day.month}/{day.day}から{len(sched)}日・JALグループ便の最安値）")
-            st.markdown(calendar_html(sched, day), unsafe_allow_html=True)
+                continue
+            prices = [f["price"] for f in fl if f.get("price")]
+            day_low = min(prices) if prices else None
+            star = day_low if prices and min(prices) != max(prices) else None  # 全便同額なら★なし
+            rows = [{"便名": ("★" if star and f.get("price") == star else "") + f["flight_no"],
+                     "時刻": f"{f['dep_time']}→{f['arr_time']}" + ("*" if f.get("tt_dep") or f.get("tt_arr") else ""),
+                     "参考運賃": f"¥{f['price']:,}" if f.get("price") else "—",
+                     "JAL": JAL_DOM_TOP,
+                     "確認": STATUS_JP.get(f.get("status", ""), "未確認"),
+                     "駅探の時刻": (f"{f['tt_dep'] or f['dep_time']}→{f['tt_arr'] or f['arr_time']}"
+                                 if f.get("tt_dep") or f.get("tt_arr") else "")} for f in fl]
+            st.dataframe(pd.DataFrame(rows), width='stretch', hide_index=True,
+                         height=min(420, 40 + 35 * len(rows)),
+                         column_config={"JAL": st.column_config.LinkColumn("JAL", display_text="JAL予約")})
+            picks.append((lab, day_low, miles, fop1, day))
 
         if len(picks) == 2:
             tot_mi = sum(p[2] for p in picks)
             tot_fop = sum(p[3] for p in picks)
             low_sum = (picks[0][1] + picks[1][1]) if picks[0][1] and picks[1][1] else None
             with st.container(border=True):
-                st.markdown("**往復合計**（選んだ日の最安便どうし）")
+                st.markdown(f"**往復合計**（{picks[0][4].month}/{picks[0][4].day} 往路 + {picks[1][4].month}/{picks[1][4].day} 復路 の最安便）")
                 st.markdown(kpi_html([
                     ("参考運賃", f"¥{low_sum:,}" if low_sum else "—",
                      f"FOP単価¥{low_sum / max(tot_fop, 1):.1f}" if low_sum else "", "#eef0fb", "#2b3a8a"),
@@ -503,7 +553,7 @@ with tab_route:
                 ]), unsafe_allow_html=True)
         st.caption("★=その日の最安便。時刻の * は駅探と異なる便で、Google Flights の最新時刻を表示（右端に駅探の時刻）。"
                    "参考運賃 = Google Flights の大人1名・片道の最安値（取得時点）。FOP は選んだ運賃・座席で計算した参考値です。"
-                   "「—」は運賃が取得できなかった便・日。購入前に必ず JAL で確認してください。")
+                   "「—」は運賃が取得できなかった便・日。「JAL予約」は JAL 国内線トップ（予約検索）へ移動します。")
 
 with tab_plan:
     st.markdown("### 📈 年間プラン・シミュレーター")
@@ -667,7 +717,7 @@ JALのLSP (Life Status Points) を効率よく貯めるための **スケジュ�
 - **最安カレンダー**: 往路・復路それぞれ、選んだ日から30〜60日分の「その日いちばん安い運賃」を表示。
   濃い緑=期間の最安、薄い緑=安い日（下位25%）、オレンジ枠=選んだ日。
 - 上のカードに **区間マイル・FOP（選んだ運賃・座席で計算）・LSP・期間の最安値と FOP単価**、往復なら合計も表示。
-- 「予約確認」から JAL 公式の該当区間・日付へ。
+- 「JAL予約」から JAL 国内線トップ（予約検索）へ。カレンダーの日付をタップすると、その日の便に切り替わります。
 
 ## 🔍 検索条件
 | 項目 | 意味 |
