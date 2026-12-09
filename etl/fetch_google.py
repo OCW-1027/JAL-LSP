@@ -46,6 +46,7 @@ def main():
     ap.add_argument("--far-days", type=int, default=90, help="ここまでを3日に1回ずつ取得")
     ap.add_argument("--slice", default="auto", help="auto / 0 / 1 / 2 / all (遠い日のどの組を取るか)")
     ap.add_argument("--start", default=None, help="YYYY-MM-DD (既定: 今日 JST)")
+    ap.add_argument("--skip", type=int, default=0, help="今日から N 日目より前は取得しない (遠い日だけ取りたいとき)")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--prev", default=None)
     ap.add_argument("--out", default="out/live.json.gz")
@@ -63,9 +64,11 @@ def main():
     targets = []
     for i in range(max(a.far_days, a.days)):
         d = start + timedelta(days=i)
+        if i < a.skip:
+            continue
         if i < a.days or sl is None or d.toordinal() % 3 == sl:
             targets.append(d)
-    print(f"start={start} near={a.days}d far≤{a.far_days}d slice={a.slice}->{sl} targets={len(targets)}", flush=True)
+    print(f"start={start} skip={a.skip} near={a.days}d far≤{a.far_days}d slice={a.slice}->{sl} targets={len(targets)}", flush=True)
 
     days, fetched = {}, {}
     # 前回分のうち今日以降の日を引き継ぐ
