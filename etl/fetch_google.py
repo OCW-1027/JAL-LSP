@@ -9,6 +9,7 @@
 取得範囲 (GitHub Actions update-live.yml が毎日実行、live-data ブランチに置く):
   - 今日から --days 日 (既定 21日) は毎日すべて取得
   - それ以降 --far-days 日目 (既定 90日目) までは 3日に1回ずつ順番に取得 (--slice auto)
+  - --budget-min を超えたら残りの日は前回値のまま保存 (1日ごとに途中保存もする)
   - 前回のファイル (--prev) とマージ: 今回取得しなかった日・取得失敗した路線は前回の値を残す
 JAL サイトにはアクセスしない。
 
@@ -48,6 +49,8 @@ def main():
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--prev", default=None)
     ap.add_argument("--out", default="out/live.json.gz")
+    ap.add_argument("--budget-min", type=float, default=0,
+                    help="この分数を超えたら残りの日は前回値のまま保存して終了 (0=無制限)")
     a = ap.parse_args()
 
     jst = timezone(timedelta(hours=9))
@@ -72,9 +75,20 @@ def main():
             if k in prev_fetched:
                 fetched[k] = prev_fetched[k]
 
+    def save():
+        os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
+        payload = {"fetched_at": stamp, "days": dict(sorted(days.items())), "day_fetched": fetched}
+        tmp = a.out + ".tmp"
+        with gzip.open(tmp, "wt", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp, a.out)
+
     total = fail = 0
     t0 = time.time()
-    for d in targets:
+    for n, d in enumerate(targets):
+        if a.budget_min and time.time() - t0 > a.budget_min * 60:
+            print(f"time budget {a.budget_min:.0f} min reached — {len(targets) - n} days keep previous data", flush=True)
+            break
         keys = sorted({(d.isoformat(), o, f["destination"])
                        for o, fl in flights_by_origin(d).items() for f in fl})
         if not keys:
@@ -100,14 +114,13 @@ def main():
         total += len(keys)
         fail += n_fail
         print(f"{d} routes={len(keys)} failed={n_fail} elapsed={time.time() - t0:.0f}s", flush=True)
+        if total and fail <= total * 0.5:
+            save()  # 途中で打ち切られても、ここまでの分は残る
 
     if not days or (total and fail > total * 0.5):
         print(f"too many failures ({fail}/{total}) — keep previous data")
         sys.exit(1)
-    os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
-    payload = {"fetched_at": stamp, "days": dict(sorted(days.items())), "day_fetched": fetched}
-    with gzip.open(a.out, "wt", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
+    save()
     print(f"saved {a.out} ({os.path.getsize(a.out) // 1024} KB) days={len(days)} queried={total} failed={fail}")
 
 
