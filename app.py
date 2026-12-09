@@ -14,7 +14,7 @@ from engine.miles import route_miles
 from engine.intl import INTL_AIRPORTS, GATEWAYS, INTL_CLASSES, FOP_RATE, intl_miles, intl_fop
 from engine import fares as fares_mod
 from engine.live import search_live, live_info, route_schedule
-from engine.intl_live import intl_schedule, intl_roundtrip, intl_lsp, SEATS as SEATS_INTL
+from engine.intl_live import intl_schedule, intl_roundtrip, intl_lsp, intl_pair_has_jal, SEATS as SEATS_INTL
 from engine.data import flights_by_origin
 
 APP_NAME = "修行ルート検索"
@@ -84,8 +84,12 @@ def route_pairs() -> list[tuple[str, str]]:
 
 
 @st.cache_data(ttl=1800, max_entries=200, show_spinner=False)
-def cached_schedule(o, d, start, ndays, live_ver):
+def cached_schedule(o, d, start, ndays, live_ver, attempt=0):
     return route_schedule(o, d, start, ndays)
+
+
+def _has_unknown(sched: dict) -> bool:
+    return any(v and all(f.get("price") is None for f in v) for v in sched.values())
 
 
 @st.cache_data(ttl=1800, max_entries=200, show_spinner=False)
@@ -93,9 +97,54 @@ def cached_intl_schedule(o, d, start, ndays, seat):
     return intl_schedule(o, d, start, ndays, seat)
 
 
+@st.cache_data(ttl=6 * 3600, max_entries=500, show_spinner=False)
+def cached_intl_has_jal(o, d, day, seat):
+    return intl_pair_has_jal(o, d, day, seat)
+
+
 @st.cache_data(ttl=1800, max_entries=300, show_spinner=False)
 def cached_intl_rt(o, d, out_day, ret_day, seat):
     return intl_roundtrip(o, d, out_day, ret_day, seat)
+
+
+# 都市コード (複数空港をまとめて検索)。選択肢の値は "@TYO" のように @ を付ける
+CITY_DOM = {"TYO": ("東京", ("HND", "NRT")), "OSA": ("大阪", ("ITM", "KIX")),
+            "SPK": ("札幌", ("CTS", "OKD")), "NGO": ("名古屋", ("NGO", "NKM"))}
+CITY_JP_INTL = {"TYO": ("東京", ("HND", "NRT")), "OSA": ("大阪", ("KIX", "ITM"))}
+CITY_INTL = {"SEL": ("ソウル", ("ICN", "GMP")), "TPE": ("台北", ("TPE", "TSA")),
+             "SHA": ("上海", ("PVG", "SHA")), "BJS": ("北京", ("PEK", "PKX"))}
+
+
+def expand(code: str, table: dict) -> tuple:
+    return table[code[1:]][1] if code.startswith("@") else (code,)
+
+
+def code_label(code: str, table: dict, fmt) -> str:
+    if code.startswith("@"):
+        nm, aps = table[code[1:]]
+        return f"🏙 {nm}（全空港: {'・'.join(aps)}）{code[1:]}"
+    return fmt(code)
+
+
+def merge_scheds(parts) -> dict:
+    """[(o, d, {日付: 便リスト|None})] → {日付: 便リスト(各便に o,d 付き)|None}."""
+    out = {}
+    for o, d, sch in parts:
+        for k, v in sch.items():
+            if v is None:
+                out.setdefault(k, None)
+                continue
+            cur = out.get(k) or []
+            out[k] = cur + [{**f, "o": o, "d": d} for f in v]
+    for k, v in out.items():
+        if v:
+            v.sort(key=lambda f: f.get("dep_time") or "")
+    return out
+
+
+def span(vals, fmt="{:,}") -> str:
+    lo, hi = min(vals), max(vals)
+    return fmt.format(lo) if lo == hi else f"{fmt.format(lo)}〜{fmt.format(hi)}"
 
 
 def kpi_html(items) -> str:
@@ -260,7 +309,7 @@ LIVE = live_info() if fares_mod.AVAILABLE else {}
 meta_line = (f"時刻表 {dates[0]} 〜 {dates[-1]} ・ 更新 {meta.get('fetched_at', '?')} ・ {meta.get('flights', 0):,}便"
              if dates else "時刻表データ未取得")
 if LIVE.get("from"):
-    meta_line += f" ／ 最新時刻・運賃 {LIVE['from']}〜{LIVE['to']}（{LIVE['fetched_at']} 取得）"
+    meta_line += f" ／ 最新時刻・運賃 {LIVE['from']}〜{LIVE['to']}（毎日更新・最終 {LIVE['fetched_at']}）"
 st.markdown(f"""<div style="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;margin:0 0 2px 0;">
   <span style="font-size:2.1rem;font-weight:800;line-height:1.15;letter-spacing:-0.01em;">🛫 {APP_NAME}</span>
   <span style="font-size:1rem;font-weight:600;color:#555;">for JAL</span>
@@ -467,13 +516,20 @@ with tab_route:
             st.warning('時刻表データがありません')
         rmin, rmax = date.fromisoformat(dates[0]), date.fromisoformat(dates[-1])
         ROUTES = route_pairs()
-        origins = sorted({o for o, _ in ROUTES}, key=lambda c: (c not in HUBS, HUBS.index(c) if c in HUBS else 0, c))
+        ROUTESET = set(ROUTES)
+        ap_origins = sorted({o for o, _ in ROUTES}, key=lambda c: (c not in HUBS, HUBS.index(c) if c in HUBS else 0, c))
+        city_opts = [f"@{c}" for c, (_, aps) in CITY_DOM.items() if sum(a in ap_origins for a in aps) >= 2]
+        origins = city_opts + ap_origins
+        dlab = lambda c: code_label(c, CITY_DOM, city)
         with st.container(border=True):
             q1, q2 = st.columns(2)
-            r_o = q1.selectbox("出発", origins, format_func=city, key="r_o",
+            r_o = q1.selectbox("出発", origins, format_func=dlab, key="r_o",
                                index=origins.index("HND") if "HND" in origins else 0)
-            dests = sorted({d for o, d in ROUTES if o == r_o}, key=lambda c: (c not in HUBS, c))
-            r_d = q2.selectbox("到着", dests, format_func=city, key="r_d",
+            o_aps = expand(r_o, CITY_DOM)
+            ap_dests = sorted({d for o, d in ROUTES if o in o_aps and d not in o_aps}, key=lambda c: (c not in HUBS, c))
+            dests = [c for c in city_opts if any(a in ap_dests for a in expand(c, CITY_DOM))
+                     and not set(expand(c, CITY_DOM)) & set(o_aps)] + ap_dests
+            r_d = q2.selectbox("到着", dests, format_func=dlab, key="r_d",
                                index=dests.index("OKA") if "OKA" in dests else 0)
             trip = choice("片道・往復", ["oneway", "round"], lambda k: {"oneway": "片道", "round": "往復"}[k],
                           key="r_trip", default="round")
@@ -497,11 +553,18 @@ with tab_route:
             if trip == "round" and ret_day:
                 legs.append(("復路", r_d, r_o, ret_day))
             with st.spinner("最新時刻・運賃を確認中…（初回は10〜30秒ほど）"):
+                n_days = lambda day: min(cal_days, (rmax - day).days + 1)
                 st.session_state["r_result"] = [
-                    (lab, o, d, day, cached_schedule(o, d, day, min(cal_days, (rmax - day).days + 1), LIVE.get("fetched_at", "")))
+                    (lab, o, d, day, merge_scheds([
+                        (a, b, cached_schedule(a, b, day, n_days(day), LIVE.get("fetched_at", ""),
+                                               st.session_state.get("r_attempt", 0)))
+                        for a in expand(o, CITY_DOM) for b in expand(d, CITY_DOM) if (a, b) in ROUTESET]))
                     for lab, o, d, day in legs]
             st.session_state["r_ctx"] = dict(fare=r_fare, cabin=r_cabin)
             st.session_state["r_sel"] = {}
+            # 取得できなかった日があれば、次の検索ではキャッシュを使わず取り直す
+            if any(_has_unknown(x[4]) for x in st.session_state["r_result"]):
+                st.session_state["r_attempt"] = st.session_state.get("r_attempt", 0) + 1
 
         res = st.session_state.get("r_result")
         if res:
@@ -513,20 +576,29 @@ with tab_route:
                 if sel_iso not in sched:
                     sel_iso = day0.isoformat()
                 day = date.fromisoformat(sel_iso)
-                miles, est = route_miles(o, d)
-                fop1 = fop_per_segment(miles, rc["fare"], rc["cabin"])
-                st.markdown(f"<div style='font-size:1.15rem;font-weight:700;margin-top:10px'>{lab}　{NAMES.get(o, o)} → {NAMES.get(d, d)}</div>",
-                            unsafe_allow_html=True)
+                pairs = sorted({(f["o"], f["d"]) for v in sched.values() if v for f in v})
+                mf = {pr: route_miles(*pr) for pr in pairs}
+                ff1 = {pr: fop_per_segment(mf[pr][0], rc["fare"], rc["cabin"]) for pr in pairs}
+                multi = len(pairs) > 1
+                miles_vals = [mf[pr][0] for pr in pairs] or [0]
+                fop_vals = [ff1[pr] for pr in pairs] or [0]
+                miles, est = miles_vals[0], any(mf[pr][1] for pr in pairs)
+                fop1 = min(fop_vals)
+                nm = lambda c: CITY_DOM[c[1:]][0] if c.startswith("@") else NAMES.get(c, c)
+                st.markdown(f"<div style='font-size:1.15rem;font-weight:700;margin-top:10px'>{lab}　{nm(o)} → {nm(d)}"
+                            + (f"<span style='font-size:.75rem;color:#666;font-weight:500'>　{' / '.join(f'{a}→{b}' for a, b in pairs)}</span>" if multi else "")
+                            + "</div>", unsafe_allow_html=True)
                 cal_low = [(k, min(p for p in (f.get("price") for f in v) if p)) for k, v in sched.items()
                            if any(f.get("price") for f in v)]
                 best = min(cal_low, key=lambda x: x[1]) if cal_low else None
                 bsub = ""
                 if best:
                     bd = date.fromisoformat(best[0])
-                    bsub = f"{bd.month}/{bd.day}・FOP単価¥{best[1] / max(fop1, 1):.1f}"
+                    bf = next(f for f in sched[best[0]] if f.get("price") == best[1])
+                    bsub = f"{bd.month}/{bd.day}・FOP単価¥{best[1] / max(ff1[(bf['o'], bf['d'])], 1):.1f}"
                 st.markdown(kpi_html([
-                    ("区間マイル", f"{miles:,}" + ("※" if est else ""), "", "#f1f0ec", "#4b5563"),
-                    ("FOP（片道）", f"{fop1:,}", FARE_CLASSES[rc["fare"]]["label"].split(" ")[0].split("（")[0], "#fbf1e3", "#8a4a08"),
+                    ("区間マイル", span(miles_vals) + ("※" if est else ""), "", "#f1f0ec", "#4b5563"),
+                    ("FOP（片道）", span(fop_vals), FARE_CLASSES[rc["fare"]]["label"].split(" ")[0].split("（")[0], "#fbf1e3", "#8a4a08"),
                     ("LSP", f"{LSP_PER_SEGMENT}", "1搭乗", "#e6f2f3", "#0a4f56"),
                     ("期間の最安", f"¥{best[1]:,}" if best else "—", bsub, "#eef0fb", "#2b3a8a"),
                 ]), unsafe_allow_html=True)
@@ -534,10 +606,16 @@ with tab_route:
                 st.markdown(f"**{lab}の最安カレンダー**　<span style='color:#666;font-size:.8rem'>{day0.month}/{day0.day}から{len(sched)}日 ・ "
                             f"<b>日付をタップするとその日の便を表示</b></span>", unsafe_allow_html=True)
                 fare_calendar(sched, day, i)
+                n_unk = sum(1 for v in sched.values() if v and all(f.get("price") is None for f in v))
+                if n_unk:
+                    st.caption(f"⚠️ {n_unk}日分は Google から運賃を取得できませんでした（混雑のため）。時刻表のみ表示しています。"
+                               "少し時間をおいて再検索すると取れることがあります。")
+                dfetch = LIVE.get("day_fetched", {}).get(day.isoformat())
                 # --- 選択日の便 ---
                 fl = sched.get(day.isoformat(), [])
-                st.markdown(f"<div style='font-weight:700;margin:6px 0 2px 0'>📅 {day.month}月{day.day}日（{WD[day.weekday()]}）の便</div>",
-                            unsafe_allow_html=True)
+                st.markdown(f"<div style='font-weight:700;margin:6px 0 2px 0'>📅 {day.month}月{day.day}日（{WD[day.weekday()]}）の便"
+                            + (f"<span style='font-weight:400;font-size:.72rem;color:#888'>　運賃 {dfetch} 取得</span>" if dfetch else "")
+                            + "</div>", unsafe_allow_html=True)
                 if not fl:
                     st.info("この日は運航便がありません。")
                     continue
@@ -545,8 +623,11 @@ with tab_route:
                 day_low = min(prices) if prices else None
                 star = day_low if prices and min(prices) != max(prices) else None  # 全便同額なら★なし
                 rows = [{"便名": ("★" if star and f.get("price") == star else "") + f["flight_no"],
+                         **({"区間": f"{f['o']}→{f['d']}"} if multi else {}),
                          "時刻": f"{f['dep_time']}→{f['arr_time']}" + ("*" if f.get("tt_dep") or f.get("tt_arr") else ""),
                          "参考運賃": f"¥{f['price']:,}" if f.get("price") else "—",
+                         **({"マイル": mf[(f['o'], f['d'])][0], "FOP": ff1[(f['o'], f['d'])]}
+                            if len(set(fop_vals)) > 1 else {}),
                          "JAL": JAL_DOM_TOP,
                          "確認": STATUS_JP.get(f.get("status", ""), "未確認"),
                          "駅探の時刻": (f"{f['tt_dep'] or f['dep_time']}→{f['tt_arr'] or f['arr_time']}"
@@ -554,7 +635,8 @@ with tab_route:
                 st.dataframe(pd.DataFrame(rows), width='stretch', hide_index=True,
                              height=min(420, 40 + 35 * len(rows)),
                              column_config={"JAL": st.column_config.LinkColumn("JAL", display_text="JAL予約")})
-                picks.append((lab, day_low, miles, fop1, day))
+                cf = next((f for f in fl if day_low and f.get("price") == day_low), fl[0])
+                picks.append((lab, day_low, mf[(cf["o"], cf["d"])][0], ff1[(cf["o"], cf["d"])], day))
 
             if len(picks) == 2 and picks[1][4] < picks[0][4]:
                 st.warning("復路の日付が往路より前になっています。カレンダーで日付を選び直してください。")
@@ -576,12 +658,17 @@ with tab_route:
                        "「—」は運賃が取得できなかった便・日。「JAL予約」は JAL 国内線トップ（予約検索）へ移動します。")
 
     else:  # ---------------- 国際線 ----------------
-        GW_INTL = ["HND", "NRT", "KIX", "NGO"]
-        dest_codes = sorted(INTL_AIRPORTS, key=lambda c: (INTL_AIRPORTS[c][3] != "asia", INTL_AIRPORTS[c][0]))
-        iname = lambda c: f"{INTL_AIRPORTS[c][0]} ({c})" if c in INTL_AIRPORTS else city(c)
+        GW_INTL = ["@TYO", "HND", "NRT", "KIX", "NGO"]
+        dest_codes = [f"@{c}" for c in CITY_INTL] + sorted(
+            INTL_AIRPORTS, key=lambda c: (INTL_AIRPORTS[c][3] != "asia", INTL_AIRPORTS[c][0]))
+        ICITY = {**CITY_JP_INTL, **CITY_INTL}
+        _iname = lambda c: f"{INTL_AIRPORTS[c][0]} ({c})" if c in INTL_AIRPORTS else city(c)
+        iname = lambda c: code_label(c, ICITY, _iname)
+        inm = lambda c: ICITY[c[1:]][0] if c.startswith("@") else _iname(c)
         with st.container(border=True):
             q1, q2 = st.columns(2)
-            i_o = q1.selectbox("出発（日本）", GW_INTL, format_func=city, key="i_o")
+            i_o = q1.selectbox("出発（日本）", GW_INTL, format_func=lambda c: code_label(c, CITY_JP_INTL, city), key="i_o",
+                               index=1)
             i_d = q2.selectbox("到着（海外）", dest_codes, format_func=iname, key="i_d",
                                index=dest_codes.index("HNL") if "HNL" in dest_codes else 0)
             i_trip = choice("片道・往復", ["oneway", "round"], lambda k: {"oneway": "片道", "round": "往復"}[k],
@@ -609,36 +696,54 @@ with tab_route:
             if i_trip == "round" and i_ret:
                 legs.append(("復路", i_d, i_o, i_ret))
             with st.spinner("Google Flights で JAL 直行便を確認中…（10〜30秒ほど）"):
-                st.session_state["i_result"] = [(lab, o, d, day, cached_intl_schedule(o, d, day, i_cal, i_seat))
-                                                for lab, o, d, day in legs]
-            st.session_state["i_ctx"] = dict(seat=i_seat, cls=i_cls, gw=i_o, dest=i_d)
+                def _pairs(o, d, day):
+                    ps = [(a, b) for a in expand(o, ICITY) for b in expand(d, ICITY)]
+                    if len(ps) == 1:
+                        return ps
+                    return [(a, b) for a, b in ps if cached_intl_has_jal(a, b, day, i_seat)] or ps[:1]
+                st.session_state["i_result"] = [
+                    (lab, o, d, day, merge_scheds([(a, b, cached_intl_schedule(a, b, day, i_cal, i_seat))
+                                                   for a, b in _pairs(o, d, day)]))
+                    for lab, o, d, day in legs]
+            st.session_state["i_ctx"] = dict(seat=i_seat, cls=i_cls)
             st.session_state["i_sel"] = {}
 
         res = st.session_state.get("i_result")
         if res:
             ic = st.session_state["i_ctx"]
             sel_map = st.session_state.setdefault("i_sel", {})
-            region = INTL_AIRPORTS[ic["dest"]][3]
-            miles, est = intl_miles(ic["gw"], ic["dest"])
-            fop1 = intl_fop(miles, region, ic["cls"])
-            lsp1 = intl_lsp(miles)
+            def _imeta(a, b):
+                gw, ds = (a, b) if b in INTL_AIRPORTS else (b, a)
+                mi, es = intl_miles(gw, ds)
+                fo = intl_fop(mi, INTL_AIRPORTS[ds][3], ic["cls"])
+                return mi, es, fo, intl_lsp(mi)
             picks = []
             for i, (lab, o, d, day0, sched) in enumerate(res):
                 sel_iso = sel_map.get(i, day0.isoformat())
                 day = date.fromisoformat(sel_iso if sel_iso in sched else day0.isoformat())
-                st.markdown(f"<div style='font-size:1.15rem;font-weight:700;margin-top:10px'>{lab}　{iname(o)} → {iname(d)}</div>",
-                            unsafe_allow_html=True)
+                pairs = sorted({(f["o"], f["d"]) for v in sched.values() if v for f in v})
+                meta = {pr: _imeta(*pr) for pr in pairs}
+                multi = len(pairs) > 1
+                mv = [meta[pr][0] for pr in pairs] or [0]
+                fv = [meta[pr][2] for pr in pairs] or [0]
+                lv = [meta[pr][3] for pr in pairs] or [0]
+                est = any(meta[pr][1] for pr in pairs) or not pairs
+                fop1 = min(fv)
+                st.markdown(f"<div style='font-size:1.15rem;font-weight:700;margin-top:10px'>{lab}　{inm(o)} → {inm(d)}"
+                            + (f"<span style='font-size:.75rem;color:#666;font-weight:500'>　{' / '.join(f'{a}→{b}' for a, b in pairs)}</span>" if multi else "")
+                            + "</div>", unsafe_allow_html=True)
                 cal_low = [(k, min(p for p in (f.get("price") for f in v) if p)) for k, v in sched.items()
                            if v and any(f.get("price") for f in v)]
                 best = min(cal_low, key=lambda x: x[1]) if cal_low else None
                 bsub = ""
                 if best:
                     bd = date.fromisoformat(best[0])
-                    bsub = f"{bd.month}/{bd.day}・FOP単価¥{best[1] / max(fop1, 1):.1f}"
+                    bf = next(f for f in sched[best[0]] if f.get("price") == best[1])
+                    bsub = f"{bd.month}/{bd.day}・FOP単価¥{best[1] / max(meta[(bf['o'], bf['d'])][2], 1):.1f}"
                 st.markdown(kpi_html([
-                    ("区間マイル", f"{miles:,}" + ("※" if est else ""), "推定" if est else "", "#f1f0ec", "#4b5563"),
-                    ("FOP（片道）", f"{fop1:,}", ic["cls"].split(" ")[0], "#fbf1e3", "#8a4a08"),
-                    ("LSP", f"{lsp1}", "1,000マイル毎5", "#e6f2f3", "#0a4f56"),
+                    ("区間マイル", span(mv) + ("※" if est else ""), "推定" if est else "", "#f1f0ec", "#4b5563"),
+                    ("FOP（片道）", span(fv), ic["cls"].split(" ")[0], "#fbf1e3", "#8a4a08"),
+                    ("LSP", span(lv), "1,000マイル毎5", "#e6f2f3", "#0a4f56"),
                     ("期間の最安(片道)", f"¥{best[1]:,}" if best else "—", bsub, "#eef0fb", "#2b3a8a"),
                 ]), unsafe_allow_html=True)
                 st.markdown(f"**{lab}の最安カレンダー（片道）**　<span style='color:#666;font-size:.8rem'>{day0.month}/{day0.day}から{len(sched)}日 ・ "
@@ -657,21 +762,27 @@ with tab_route:
                 day_low = min(prices) if prices else None
                 star = day_low if prices and min(prices) != max(prices) else None
                 rows = [{"便名": ("★" if star and f.get("price") == star else "") + f["flight_no"],
+                         **({"区間": f"{f['o']}→{f['d']}"} if multi else {}),
                          "時刻": f"{f['dep_time']}→{f['arr_time']}" + (f"（+{f['plus_days']}日）" if f.get("plus_days") else ""),
                          "参考運賃(片道)": f"¥{f['price']:,}" if f.get("price") else "—",
+                         **({"FOP": meta[(f['o'], f['d'])][2]} if len(set(fv)) > 1 else {}),
                          "JAL": JAL_INTL_TOP} for f in fl]
                 st.dataframe(pd.DataFrame(rows), width='stretch', hide_index=True,
                              height=min(420, 40 + 35 * len(rows)),
                              column_config={"JAL": st.column_config.LinkColumn("JAL", display_text="JAL予約")})
-                picks.append((day_low, day))
+                cf = next((f for f in fl if day_low and f.get("price") == day_low), fl[0])
+                picks.append((day_low, day, cf["o"], cf["d"]))
 
             if len(picks) == 2 and picks[1][1] < picks[0][1]:
                 st.warning("復路の日付が往路より前になっています。カレンダーで日付を選び直してください。")
             elif len(picks) == 2:
-                rt = cached_intl_rt(ic["gw"], ic["dest"], picks[0][1], picks[1][1], ic["seat"])
+                gw_a, ds_a = picks[0][2], picks[0][3]          # 往路の最安便の空港どうしで往復検索
+                rt = cached_intl_rt(gw_a, ds_a, picks[0][1], picks[1][1], ic["seat"])
+                m_rt = meta_rt = _imeta(gw_a, ds_a)
+                fop1, lsp1, miles = m_rt[2], m_rt[3], m_rt[0]
                 ow_sum = (picks[0][0] + picks[1][0]) if picks[0][0] and picks[1][0] else None
                 with st.container(border=True):
-                    st.markdown(f"**往復合計**（{picks[0][1].month}/{picks[0][1].day} 出発 → {picks[1][1].month}/{picks[1][1].day} 帰国）")
+                    st.markdown(f"**往復合計**（{picks[0][1].month}/{picks[0][1].day} 出発 → {picks[1][1].month}/{picks[1][1].day} 帰国・{gw_a}⇄{ds_a}）")
                     st.markdown(kpi_html([
                         ("往復運賃", f"¥{rt:,}" if rt else "—",
                          (f"片道×2 ¥{ow_sum // 1000:,}k" if ow_sum else ""), "#eef0fb", "#2b3a8a"),
@@ -848,6 +959,8 @@ JALのLSP (Life Status Points) を効率よく貯めるための **スケジュ�
   濃い緑=期間の最安、薄い緑=安い日（下位25%）、オレンジ枠=選んだ日。
 - 上のカードに **区間マイル・FOP（選んだ運賃・座席で計算）・LSP・期間の最安値と FOP単価**、往復なら合計も表示。
 - 「JAL予約」から JAL 国内線トップ（予約検索）へ。カレンダーの日付をタップすると、その日の便に切り替わります。
+- **🏙 都市コード**: 出発・到着で「東京（全空港: HND・NRT）TYO」「大阪（ITM・KIX）OSA」「札幌（CTS・OKD）SPK」「名古屋（NGO・NKM）」、
+  国際線では「ソウル（ICN・GMP）」「台北（TPE・TSA）」「上海（PVG・SHA）」「北京（PEK・PKX）」を選ぶと、全空港の便をまとめて表示します（表に「区間」列）。
 - **🌏 国際線** に切り替えると、日本の空港（羽田・成田・関西・中部）発着の **JAL 運航の直行便** を同じ形で表示します。
   座席（エコノミー〜ファースト）を選ぶとその座席の最安値、予約クラスで FOP を計算。LSP は **1,000区間マイルごとに 5**。
   往復のときは **Google の往復検索の最安値**（片道×2 よりかなり安いことが多い）と FOP・LSP・マイルの合計を表示します。

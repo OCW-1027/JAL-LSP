@@ -67,7 +67,8 @@ def live_info() -> dict:
         return {}
     days = sorted(d.get("days", {}))
     return {"fetched_at": d.get("fetched_at"), "from": days[0] if days else None,
-            "to": days[-1] if days else None, "n_days": len(days)}
+            "to": days[-1] if days else None, "n_days": len(days),
+            "day_fetched": d.get("day_fetched", {})}
 
 
 def _from_live(day_iso: str, route: str):
@@ -86,7 +87,11 @@ def _from_live(day_iso: str, route: str):
 fares_missing = object()
 
 
-def build_overlay(keys, live_fetch: bool = True, cap: int = MAX_STAGE_FETCH) -> tuple[dict, dict]:
+ONDEMAND_DEADLINE = 20   # アプリからのその場の問い合わせは最大20秒で打ち切る
+
+
+def build_overlay(keys, live_fetch: bool = True, cap: int = MAX_STAGE_FETCH,
+                  deadline: float | None = ONDEMAND_DEADLINE) -> tuple[dict, dict]:
     """keys: (day_iso, o, d) → overlay と統計."""
     ov, need = {}, []
     for k in dict.fromkeys(keys):
@@ -97,7 +102,7 @@ def build_overlay(keys, live_fetch: bool = True, cap: int = MAX_STAGE_FETCH) -> 
             ov[k] = v
     stats = {"from_live": len(ov), "fetched": 0, "failed": 0, "skipped": 0}
     if live_fetch and need:
-        got = fares.fetch_many(need[:cap], workers=5)
+        got = fares.fetch_many(need[:cap], workers=5, deadline=deadline)
         ov.update(got)
         stats["fetched"] = len(got)
         stats["failed"] = sum(1 for v in got.values() if v is None)

@@ -115,14 +115,26 @@ def route_flights(day: str | date, o: str, d: str, retries: int = 3) -> dict[str
     return result
 
 
-def fetch_many(keys, workers: int = 4) -> dict[tuple[str, str, str], dict | None]:
-    """keys: iterable of (day_iso, origin, dest) → {key: {便番号: rec} | None}."""
+def fetch_many(keys, workers: int = 4, deadline: float | None = None) -> dict[tuple[str, str, str], dict | None]:
+    """keys: iterable of (day_iso, origin, dest) → {key: {便番号: rec} | None}.
+
+    deadline (秒) を過ぎても終わらない区間は None (未確認) として返す (画面が固まらないように)。
+    """
+    from concurrent.futures import wait
     keys = list(dict.fromkeys(keys))
     if not keys:
         return {}
-    with ThreadPoolExecutor(max_workers=workers) as ex:
-        vals = list(ex.map(lambda k: route_flights(*k), keys))
-    return dict(zip(keys, vals))
+    ex = ThreadPoolExecutor(max_workers=workers)
+    futs = {ex.submit(route_flights, *k): k for k in keys}
+    done, _ = wait(futs, timeout=deadline)
+    out = {k: None for k in keys}
+    for f in done:
+        try:
+            out[futs[f]] = f.result()
+        except Exception:
+            pass
+    ex.shutdown(wait=deadline is None, cancel_futures=True)
+    return out
 
 
 def _to_min(hhmm: str) -> int:

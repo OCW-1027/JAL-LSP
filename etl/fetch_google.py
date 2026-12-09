@@ -1,11 +1,18 @@
-"""Google Flights から今後 N 日分・全路線の JAL グループ便の最新時刻と参考最安運賃を取得.
+"""Google Flights から全路線の JAL グループ便の最新時刻と参考最安運賃を取得.
 
 出力: live.json.gz
-  {"fetched_at": ISO, "days": {"2027-01-20": {"HND-OKA": {"JL901": ["06:20", "09:20", 14350], ...},
-                                              "AAA-BBB": null (取得失敗)}}}
-GitHub Actions (update-live.yml) が毎日実行し、live-data ブランチに置く。JAL サイトにはアクセスしない。
+  {"fetched_at": "YYYY-MM-DD HH:MM",
+   "days": {"2027-01-20": {"HND-OKA": {"JL901": ["06:20", "09:20", 14350], ...},
+                           "AAA-BBB": null (取得失敗)}},
+   "day_fetched": {"2027-01-20": "YYYY-MM-DD HH:MM"}}
 
-使い方: python etl/fetch_google.py --days 14 --out out/live.json.gz
+取得範囲 (GitHub Actions update-live.yml が毎日実行、live-data ブランチに置く):
+  - 今日から --days 日 (既定 21日) は毎日すべて取得
+  - それ以降 --far-days 日目 (既定 90日目) までは 3日に1回ずつ順番に取得 (--slice auto)
+  - 前回のファイル (--prev) とマージ: 今回取得しなかった日・取得失敗した路線は前回の値を残す
+JAL サイトにはアクセスしない。
+
+使い方: python etl/fetch_google.py --prev prev/live.json.gz --out out/live.json.gz
 """
 import argparse
 import gzip
@@ -20,50 +27,88 @@ from engine import fares  # noqa: E402
 from engine.data import flights_by_origin  # noqa: E402
 
 
+def load_prev(path):
+    if not path or not os.path.exists(path):
+        return {}, {}
+    try:
+        with gzip.open(path, "rt", encoding="utf-8") as f:
+            d = json.load(f)
+        return d.get("days", {}), d.get("day_fetched", {})
+    except Exception as e:
+        print(f"prev file unreadable: {e}")
+        return {}, {}
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--days", type=int, default=21)
+    ap.add_argument("--days", type=int, default=21, help="毎日すべて取得する日数")
+    ap.add_argument("--far-days", type=int, default=90, help="ここまでを3日に1回ずつ取得")
+    ap.add_argument("--slice", default="auto", help="auto / 0 / 1 / 2 / all (遠い日のどの組を取るか)")
     ap.add_argument("--start", default=None, help="YYYY-MM-DD (既定: 今日 JST)")
     ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--prev", default=None)
     ap.add_argument("--out", default="out/live.json.gz")
     a = ap.parse_args()
 
     jst = timezone(timedelta(hours=9))
-    start = date.fromisoformat(a.start) if a.start else datetime.now(jst).date()
-    days = {}
+    now = datetime.now(jst)
+    start = date.fromisoformat(a.start) if a.start else now.date()
+    stamp = now.strftime("%Y-%m-%d %H:%M")
+    prev_days, prev_fetched = load_prev(a.prev)
+
+    sl = (start.toordinal() % 3) if a.slice == "auto" else (None if a.slice == "all" else int(a.slice))
+    targets = []
+    for i in range(max(a.far_days, a.days)):
+        d = start + timedelta(days=i)
+        if i < a.days or sl is None or d.toordinal() % 3 == sl:
+            targets.append(d)
+    print(f"start={start} near={a.days}d far≤{a.far_days}d slice={a.slice}->{sl} targets={len(targets)}", flush=True)
+
+    days, fetched = {}, {}
+    # 前回分のうち今日以降の日を引き継ぐ
+    for k, v in prev_days.items():
+        if k >= start.isoformat():
+            days[k] = v
+            if k in prev_fetched:
+                fetched[k] = prev_fetched[k]
+
     total = fail = 0
     t0 = time.time()
-    for i in range(a.days):
-        d = start + timedelta(days=i)
+    for d in targets:
         keys = sorted({(d.isoformat(), o, f["destination"])
                        for o, fl in flights_by_origin(d).items() for f in fl})
         if not keys:
             continue
         got = fares.fetch_many(keys, workers=a.workers)
-        # 失敗分はもう一度だけ (少し間をあけて)
         retry = [k for k, v in got.items() if v is None]
-        if retry:
+        if retry:  # 失敗分はもう一度だけ (少し間をあけて)
             time.sleep(5)
             for k in retry:
                 fares._cache.pop(k, None)
             got.update(fares.fetch_many(retry, workers=2))
+        old = days.get(d.isoformat(), {}) or {}
         day = {}
         for (_, o, dd), v in got.items():
-            day[f"{o}-{dd}"] = None if v is None else {k: [r["dep"], r["arr"], r["price"]] for k, r in v.items()}
+            r = f"{o}-{dd}"
+            if v is None:
+                day[r] = old.get(r)          # 失敗 → 前回の値 (無ければ null)
+            else:
+                day[r] = {k: [x["dep"], x["arr"], x["price"]] for k, x in v.items()}
         days[d.isoformat()] = day
-        n_fail = sum(1 for v in day.values() if v is None)
+        fetched[d.isoformat()] = stamp
+        n_fail = sum(1 for v in got.values() if v is None)
         total += len(keys)
         fail += n_fail
         print(f"{d} routes={len(keys)} failed={n_fail} elapsed={time.time() - t0:.0f}s", flush=True)
 
-    if not days or fail > total * 0.5:
+    if not days or (total and fail > total * 0.5):
         print(f"too many failures ({fail}/{total}) — keep previous data")
         sys.exit(1)
     os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
-    payload = {"fetched_at": datetime.now(jst).strftime("%Y-%m-%d %H:%M"), "days": days}
+    payload = {"fetched_at": stamp, "days": dict(sorted(days.items())), "day_fetched": fetched}
     with gzip.open(a.out, "wt", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
-    print(f"saved {a.out} ({os.path.getsize(a.out) // 1024} KB) days={len(days)} routes={total} failed={fail}")
+    print(f"saved {a.out} ({os.path.getsize(a.out) // 1024} KB) days={len(days)} queried={total} failed={fail}")
 
 
 if __name__ == "__main__":
