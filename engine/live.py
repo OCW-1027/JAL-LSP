@@ -24,7 +24,7 @@ from datetime import date, timedelta
 
 from . import fares
 from .data import flights_by_origin
-from .optimizer import search_routes, revalidate
+from .optimizer import search_routes, revalidate, apply_overlay, _MISSING
 
 LIVE_URL = os.environ.get(
     "JAL_LSP_LIVE_URL",
@@ -181,3 +181,21 @@ def search_live(bases, start: date, end: date, pattern: str, fare_class: str, *,
     if objective == "cheap":
         out = [r for r in out if r.price is not None]
     return out[:top_n], info
+
+
+def route_schedule(o: str, d: str, start: date, ndays: int) -> dict[str, list[dict]]:
+    """区間 o→d の start から ndays 日分の便一覧 (最新時刻・参考運賃を重ねたもの).
+
+    戻り値: {'2027-01-20': [{flight_no, dep_time, arr_time, miles, price, status, tt_dep, tt_arr, ...}], ...}
+    便が無い日は空リスト。
+    """
+    days = [start + timedelta(days=i) for i in range(ndays)]
+    flights = {x: [f for f in flights_by_origin(x).get(o, []) if f["destination"] == d] for x in days}
+    keys = [(x.isoformat(), o, d) for x in days if flights[x]]
+    ov, _ = build_overlay(keys, cap=ndays)
+    out = {}
+    for x in days:
+        k = (x.isoformat(), o, d)
+        rows = [apply_overlay(f, ov.get(k, _MISSING)) for f in flights[x]]
+        out[x.isoformat()] = sorted(rows, key=lambda f: f["dep_time"])
+    return out
