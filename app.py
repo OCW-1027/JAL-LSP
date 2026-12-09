@@ -12,6 +12,8 @@ from engine.rules import (FARE_CLASSES, CABIN_CLASSES, STATUS_THRESHOLDS, LSP_MI
                           fop_per_segment, LSP_PER_SEGMENT)
 from engine.miles import route_miles
 from engine.intl import INTL_AIRPORTS, GATEWAYS, INTL_CLASSES, FOP_RATE, intl_miles, intl_fop
+from engine import fares as fares_mod
+from engine.live import search_live, live_info
 
 APP_NAME = "修行ルート検索"
 st.set_page_config(page_title=APP_NAME, page_icon="🛫", layout="wide", initial_sidebar_state="collapsed")
@@ -35,14 +37,31 @@ def google_url(o, d, dt: date) -> str:
     return f"https://www.google.com/travel/flights?q=Flights%20from%20{o}%20to%20{d}%20on%20{dt.isoformat()}"
 
 
-@st.cache_data(ttl=3600, max_entries=300, show_spinner=False)
+@st.cache_data(ttl=1800, max_entries=300, show_spinner=False)
 def cached_search(bases, start, end, pattern, fare, seg_min, seg_max, top_n, budget,
-                  diversify, max_per, finals, allowed, cabin, objective):
-    return search_routes(list(bases), start, end, pattern, fare,
-                         min_segments=seg_min, max_segments=seg_max, top_n=top_n,
-                         time_budget_sec=float(budget), diversify=diversify,
-                         max_per_first_dest=max_per, final_dests=list(finals) or None,
-                         allowed_airports=list(allowed) or None, cabin=cabin, objective=objective)
+                  diversify, max_per, finals, allowed, cabin, objective, use_live, live_ver):
+    kw = dict(min_segments=seg_min, max_segments=seg_max, top_n=top_n,
+              time_budget_sec=float(budget), diversify=diversify,
+              max_per_first_dest=max_per, final_dests=list(finals) or None,
+              allowed_airports=list(allowed) or None, cabin=cabin, objective=objective)
+    if use_live:
+        return search_live(list(bases), start, end, pattern, fare, **kw)
+    return search_routes(list(bases), start, end, pattern, fare, **kw), {}
+
+
+STATUS_JP = {"ok": "✓ 最新", "partner": "✓ 提携便", "notlisted": "⚠️ Google未掲載",
+             "unknown": "未確認", "unchecked": "未確認", "": "未確認"}
+
+
+def _yen_cell(s) -> str:
+    return f"¥{s.price:,}" if s.price is not None else "—"
+
+
+def _time_cell(s) -> str:
+    t = f"{s.dep_time}→{s.arr_time}"
+    if s.tt_dep or s.tt_arr:
+        t += f"（駅探 {s.tt_dep or s.dep_time}→{s.tt_arr or s.arr_time}）"
+    return t
 
 
 def choice(label, options, fmt, key, default=None, help=None):
@@ -97,14 +116,17 @@ header[data-testid="stHeader"]{display:none;}
 }
 </style>""", unsafe_allow_html=True)
 
+LIVE = live_info() if fares_mod.AVAILABLE else {}
 meta_line = (f"時刻表 {dates[0]} 〜 {dates[-1]} ・ 更新 {meta.get('fetched_at', '?')} ・ {meta.get('flights', 0):,}便"
              if dates else "時刻表データ未取得")
+if LIVE.get("from"):
+    meta_line += f" ／ 最新時刻・運賃 {LIVE['from']}〜{LIVE['to']}（{LIVE['fetched_at']} 取得）"
 st.markdown(f"""<div style="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;margin:0 0 2px 0;">
   <span style="font-size:2.1rem;font-weight:800;line-height:1.15;letter-spacing:-0.01em;">🛫 {APP_NAME}</span>
   <span style="font-size:1rem;font-weight:600;color:#555;">for JAL</span>
   <span style="font-size:.7rem;padding:2px 9px;border:1px solid #9a9a9a;border-radius:999px;color:#666;">非公式</span>
 </div>
-<div style="color:#555;font-size:.9rem;margin:2px 0 0 0;">日付を入れるだけで、LSP・FOPが貯まる乗継ルートを提案。運賃は扱いません（JALで直接確認）</div>
+<div style="color:#555;font-size:.9rem;margin:2px 0 0 0;">日付を入れるだけで、LSP・FOPが貯まる乗継ルートを提案。最新時刻・参考最安運賃は Google Flights で確認（予約はJALで）</div>
 <div style="color:#888;font-size:.72rem;margin:2px 0 8px 0;">{meta_line}</div>""", unsafe_allow_html=True)
 
 tab_search, tab_plan, tab_table, tab_help = st.tabs(["🔍 検索", "📈 プラン", "📋 路線表", "📖 使い方"])
@@ -129,9 +151,16 @@ with tab_search:
         day = c2.date_input("日付", value=default_day, min_value=dmin, max_value=dmax, key="day")
         stay = c3.selectbox("滞在", ["day", "1n2d", "2n3d"], key="stay",
                             format_func=lambda k: {"day": "日帰り", "1n2d": "1泊2日", "2n3d": "2泊3日"}[k])
-        obj = choice("なにを増やす？", ["lsp", "fop", "count"],
-                     lambda k: {"lsp": "LSP（搭乗回数）", "fop": "FOP（年間ステイタス）", "count": "回数（短時間で）"}[k],
+        obj = choice("なにを優先？", ["lsp", "fop", "count", "cheap"],
+                     lambda k: {"lsp": "LSP（搭乗回数）", "fop": "FOP（ステイタス）", "count": "短時間で回数",
+                                "cheap": "💴 安さ（LSP単価）"}[k],
                      key="obj", default=st.session_state["obj"])
+        use_live = st.toggle("最新時刻・参考運賃で検索（Google Flights）", value=fares_mod.AVAILABLE, key="use_live",
+                             disabled=not fares_mod.AVAILABLE or obj == "cheap",
+                             help="駅探の時刻表に Google Flights の最新時刻と最安運賃を重ねて検索します。"
+                                  "時刻が変わった便の乗継も正しく判定されます（JALサイトにはアクセスしません）。")
+        if obj == "cheap":
+            use_live = True
         go = st.button("🔍 ルートを探す", type="primary", width='stretch')
 
         with st.expander("詳細設定（到着空港・使う空港・運賃・座席・セグメント数）"):
@@ -141,7 +170,7 @@ with tab_search:
             allowed = st.multiselect("使う空港を限定（指定するとこの空港間のみ。出発・到着の指定は無視）",
                                      ap_codes, format_func=city, key="allowed")
             b1, b2, b3 = st.columns(3)
-            end_day = b1.date_input("終了日（複数日を一括検索）", value=day, min_value=dmin, max_value=dmax, key="end_day")
+            end_day = b1.date_input("最後の出発日（複数日を一括検索）", value=day, min_value=dmin, max_value=dmax, key="end_day")
             fare = b2.selectbox("運賃（FOP計算用）", list(FARE_CLASSES), index=2, format_func=lambda k: FARE_CLASSES[k]["label"], key="fare")
             cabin = b3.selectbox("座席（FOP計算用）", list(CABIN_CLASSES), index=0, format_func=lambda k: CABIN_CLASSES[k]["label"], key="cabin")
             seg_min, seg_max = st.slider("セグメント数の範囲", 2, 24, key="seg")
@@ -160,41 +189,80 @@ with tab_search:
     if go:
         bases = [dep] + [b for b in bases_extra if b != dep]
         end_day = max(end_day, day)
-        if end_day < day:
-            end_day = day
-        with st.spinner("検索中…"):
-            results = cached_search(tuple(bases), day, end_day, stay, fare, seg_min, seg_max, top_n, budget,
-                                    diversify, max_per, tuple(finals), tuple(allowed), cabin, obj)
+        # 終了日 = 最後の「出発日」。泊数ぶん後ろに延ばして検索する
+        search_end = end_day + timedelta(days={"day": 0, "1n2d": 1, "2n3d": 2}[stay])
+        msg = "検索中…（最新時刻・運賃を Google Flights で確認しています。最大30秒ほど）" if use_live else "検索中…"
+        with st.spinner(msg):
+            results, live_stat = cached_search(tuple(bases), day, search_end, stay, fare, seg_min, seg_max, top_n, budget,
+                                               diversify, max_per, tuple(finals), tuple(allowed), cabin, obj,
+                                               use_live, LIVE.get("fetched_at", ""))
         st.session_state["results"] = results
-        st.session_state["results_ctx"] = dict(dep=dep, day=day, stay=stay, obj=obj, fare=fare, cabin=cabin)
+        st.session_state["sort_key"] = "yen_lsp" if obj == "cheap" else {"fop": "fop", "count": "time"}.get(obj, "lsp")
+        st.session_state["results_ctx"] = dict(dep=dep, day=day, stay=stay, obj=obj, fare=fare, cabin=cabin,
+                                               live=use_live, live_stat=live_stat)
 
     results = st.session_state.get("results")
     ctx = st.session_state.get("results_ctx", {})
     if results is not None:
         stay_jp = {"day": "日帰り", "1n2d": "1泊2日", "2n3d": "2泊3日"}
-        obj_jp = {"lsp": "LSP優先", "fop": "FOP優先", "count": "回数優先"}
+        obj_jp = {"lsp": "LSP優先", "fop": "FOP優先", "count": "回数優先", "cheap": "安さ優先"}
         st.markdown("---")
         if not results:
             st.info("条件に合うルートが見つかりませんでした。セグメント数の範囲を広げるか、検索時間を増やしてみてください。")
         else:
+            has_fare = bool(ctx.get("live"))
+            ls = ctx.get("live_stat") or {}
+            if has_fare:
+                notes = []
+                if ls.get("mode") == "live":
+                    notes.append(f"毎日取得の Google Flights データ（{LIVE.get('fetched_at', '')}）で時刻・運賃を確認")
+                else:
+                    notes.append(f"Google Flights で {ls.get('fetched', 0)}区間をその場で確認")
+                if ls.get("dropped"):
+                    notes.append(f"最新時刻で乗継が間に合わない {ls['dropped']}件を除外")
+                if ls.get("failed"):
+                    notes.append(f"{ls['failed']}区間は取得できず（未確認）")
+                st.caption("✅ " + "・".join(notes))
             r1, r2 = st.columns([2, 1])
             r1.markdown(f"#### {city(ctx['dep'])}発 ・ {ctx['day']} ・ {stay_jp[ctx['stay']]}　"
                         f"<span style='color:#666;font-size:0.8em'>{obj_jp[ctx['obj']]}・{len(results)}件</span>", unsafe_allow_html=True)
-            sort_key = r2.selectbox("並び替え", ["lsp", "fop", "time"], format_func=lambda k: {"lsp": "LSP順", "fop": "FOP順", "time": "短時間順"}[k],
+            SORTS = {"lsp": "LSP順", "fop": "FOP順", "time": "短時間順"}
+            if has_fare:
+                SORTS.update({"price": "安い順", "yen_lsp": "LSP単価が安い順", "yen_fop": "FOP単価が安い順"})
+            if st.session_state.get("sort_key") not in SORTS:
+                st.session_state["sort_key"] = "lsp"
+            sort_key = r2.selectbox("並び替え", list(SORTS), format_func=SORTS.get,
                                     key="sort_key", label_visibility="collapsed")
             view = st.radio("表示", ["カード", "表"], horizontal=True, key="view", label_visibility="collapsed")
             if sort_key == "lsp":
                 results = sorted(results, key=lambda r: (-r.lsp, -r.fop))
             elif sort_key == "fop":
                 results = sorted(results, key=lambda r: (-r.fop, -r.lsp))
-            else:
+            elif sort_key == "time":
                 results = sorted(results, key=lambda r: (r.total_minutes / max(r.num_segments, 1)))
+            else:
+                INF = float("inf")
+                def _yen(r):
+                    t = r.price
+                    if t is None:
+                        return INF
+                    return t if sort_key == "price" else t / max(r.lsp if sort_key == "yen_lsp" else r.fop, 1)
+                results = sorted(results, key=lambda r: (_yen(r), -r.lsp))
 
             if view == "表":
                 df = pd.DataFrame([route_to_dict(r) for r in results])
                 df["fop_seg"] = (df["fop"] / df["segments"]).round(0).astype(int)
-                show = df[["date", "route", "segments", "airports", "lsp", "fop", "fop_seg", "miles"]]
-                show.columns = ["日付", "ルート", "セグ", "空港数", "LSP", "FOP", "FOP/セグ", "マイル"]
+                cols = ["date", "route", "segments", "airports", "lsp", "fop", "fop_seg", "miles"]
+                names = ["日付", "ルート", "セグ", "空港数", "LSP", "FOP", "FOP/セグ", "マイル"]
+                if has_fare:
+                    tot = [r.price for r in results]
+                    df["yen"] = tot
+                    df["yen_lsp"] = [round(t / r.lsp) if t else None for t, r in zip(tot, results)]
+                    df["yen_fop"] = [round(t / r.fop, 1) if t else None for t, r in zip(tot, results)]
+                    cols += ["yen", "yen_lsp", "yen_fop"]
+                    names += ["運賃(円)", "円/LSP", "円/FOP"]
+                show = df[cols]
+                show.columns = names
                 st.dataframe(show, width='stretch', hide_index=True, height=min(500, 50 + len(show) * 35))
 
             for i, r in enumerate(results):
@@ -204,31 +272,48 @@ with tab_search:
                     tag = ('<span style="background:#0f6e78;color:#fff;padding:2px 10px;border-radius:6px;font-size:.75rem;font-weight:700;">おすすめ</span>'
                            if i == 0 else f'<span style="font-weight:700;color:#333;">#{i+1}</span>')
                     date_note = f" ・ {first.flight_date} 発" if len(set(s.flight_date for s in r.segments)) > 1 or ctx.get('stay') != 'day' else ""
-                    box = "flex:1;border-radius:10px;padding:8px 10px;"
+                    box = "flex:1;min-width:0;border-radius:10px;padding:8px 10px;"
+                    fo = has_fare
+                    yen_box = ""
+                    if fo:
+                        if r.price is not None:
+                            yv, ysub = f"¥{r.price:,}", f"LSP単価 ¥{r.price // max(r.lsp, 1):,}"
+                        else:
+                            yv, ysub = (f"¥{r.price_partial:,}〜" if r.price_partial else "—"), f"{r.price_missing}区間 運賃不明"
+                        yen_box = (f'<div style="{box}background:#eef0fb;color:#2b3a8a;"><div style="font-size:.7rem;">参考運賃</div>'
+                                   f'<div style="font-size:1.3rem;font-weight:700;line-height:1.1;">{yv}</div>'
+                                   f'<div style="font-size:.65rem;opacity:.8;">{ysub}</div></div>')
                     lab = "font-size:.7rem;"
                     val = "font-size:1.3rem;font-weight:700;line-height:1.1;"
                     st.markdown(f"""<div style="display:flex;align-items:center;gap:10px;font-size:.8rem;color:#666;">{tag}<span>{r.num_segments}セグ ・ {r.num_airports}空港 ・ {first.dep_time}〜{last.arr_time}{date_note}</span></div>
 <div style="display:flex;gap:8px;margin:6px 0 4px 0;">
 <div style="{box}background:#e6f2f3;color:#0a4f56;"><div style="{lab}">LSP</div><div style="{val}">{r.lsp}</div></div>
 <div style="{box}background:#fbf1e3;color:#8a4a08;"><div style="{lab}">FOP</div><div style="{val}">{r.fop:,}</div></div>
-<div style="{box}background:#f1f0ec;color:#4b5563;"><div style="{lab}">マイル</div><div style="{val}">{r.miles:,}</div></div></div>""", unsafe_allow_html=True)
+<div style="{box}background:#f1f0ec;color:#4b5563;"><div style="{lab}">マイル</div><div style="{val}">{r.miles:,}</div></div>{yen_box}</div>""", unsafe_allow_html=True)
                     st.markdown(f"**{names_path}**")
                     with st.expander("区間の詳細・JALで確認"):
                         rows = [{"便名": s.flight_no, "日付": s.flight_date.isoformat(),
                                  "区間": f"{NAMES.get(s.origin, s.origin)} → {NAMES.get(s.destination, s.destination)}",
-                                 "出発": s.dep_time, "到着": s.arr_time, "マイル": s.miles,
+                                 "時刻": _time_cell(s), "マイル": s.miles,
                                  "FOP": fop_per_segment(s.miles, ctx["fare"], ctx["cabin"]),
+                                 **({"参考運賃": _yen_cell(s), "確認": STATUS_JP.get(s.status, "未確認")} if fo else {}),
                                  "JAL": jal_url(s.origin, s.destination, s.flight_date),
-                                 "Google": google_url(s.origin, s.destination, s.flight_date)} for s in r.segments]
+                                 "Google": google_url(s.origin, s.destination, s.flight_date)} for j, s in enumerate(r.segments)]
                         st.dataframe(pd.DataFrame(rows), width='stretch', hide_index=True,
                                      column_config={"JAL": st.column_config.LinkColumn("JAL", display_text="JALで確認"),
                                                     "Google": st.column_config.LinkColumn("Google", display_text="Google")})
                         if any(getattr(s, "miles_est", False) for s in r.segments):
                             st.caption("※一部の区間マイルは推定値です")
+                        if fo:
+                            st.caption("時刻は Google Flights の最新値（駅探と違う便はカッコ内に駅探の時刻）。"
+                                       "参考運賃 = 大人1名・片道の最安値（取得時点）。提携便（FDA等）は運航会社の運賃。"
+                                       "「Google未掲載」は運休・満席などの可能性があります。運賃種別により FOP は変わります。"
+                                       "購入前に JAL で必ず確認してください。")
 
     st.markdown("---")
     st.caption("時刻表出典: 駅探 JAL国内線時刻表（週1回自動更新）。本サイトは JAL とは無関係の非公式ツールです。"
-               "運賃は表示しません。予約前に必ず JAL 公式で運航・乗継可否・運賃をご確認ください。"
+               "参考運賃は Google Flights の取得時点の最安値で、実際の価格・空席とは異なる場合があります。"
+               "予約前に必ず JAL 公式で運航・乗継可否・運賃をご確認ください。"
                "FOP・ステイタス基準は変更されることがあります。")
 
 with tab_plan:
@@ -374,8 +459,16 @@ JALのLSP (Life Status Points) を効率よく貯めるための **スケジュ�
 「この日にどんな乗継ルートが組めるか」を自動で探し、LSPが多い順に表示します。
 
 ## ⚠️ 重要な前提
-- **運賃は扱いません。** JAL国内線の運賃は残席で日々変動するため、事前推定に意味がありません。
-  気になるルートは各便の **JAL リンク** から実価格を確認してください。
+- **最新時刻と参考運賃は Google Flights で確認します。** 「最新時刻・参考運賃で検索」をオンにすると、
+  駅探の時刻表に Google Flights の **最新の出発・到着時刻** と **最安運賃** を便名で重ねて検索します。
+  駅探の時刻が古い便（冬ダイヤで到着が10分遅い等）も正しい時刻で乗継を判定し、間に合わないルートは除外します。
+  今後21日分は毎日自動で全路線を取得済み、それ以降はその場で問い合わせます（JALサイトにはアクセスしません）。
+- **「💴 安さ（LSP単価）」** を選ぶと、1 LSP あたりの運賃が安いルートを探します（同じ経路でも安い便の組合せを優先）。
+  「安い順」「LSP単価が安い順」「FOP単価が安い順」で並び替えもできます。
+- 運賃は **大人1名・片道の最安値（取得時点）** で、残席により刻々と変わります。運賃種別（セイバー等）は分からないため
+  FOP は詳細設定の運賃で計算しています。**購入前に各便の JAL リンクで必ず確認**してください。
+- 区間の「確認」欄: ✓最新＝便名で一致 ／ ✓提携便＝FDA等のコードシェアを時刻で一致 ／
+  ⚠️Google未掲載＝運休・満席などの可能性 ／ 未確認＝Google に情報なし（RAC 便など）
 - **データは日付ごとの実運航スケジュール** (駅探のJAL時刻表を週1回自動取得)。
   曜日限定便・運休は自動反映されますが、最終確認は必ず JAL 公式で。
 - **LSP は 1搭乗 = 5pt** (距離不問)。短距離・多セグメントが有利です。
@@ -399,11 +492,11 @@ JALのLSP (Life Status Points) を効率よく貯めるための **スケジュ�
 **結果の多様化**: 早朝便のある特定都市に結果が偏るのを防ぎます
 
 ## 📊 結果の見方
-一覧表で概要を確認 → 各ルートを展開 → 便名・時刻・JALリンク。
+一覧表で概要を確認 → 各ルートを展開 → 便名・時刻・参考運賃・JALリンク。
 表示マイルは JAL公式の区間マイル表 (新路線は推定値・注記あり)。FOP は参考値です。
 
 ## 🔄 データ更新
-GitHub Actions が毎週月曜に翌60日分を自動取得して `data/` を更新し、Streamlit Cloud が再デプロイします。
+時刻表: GitHub Actions が毎週月曜に自動取得。最新時刻・運賃: 毎朝 05:40 に今後21日分・全路線を Google Flights から自動取得。
 手動更新: GitHub → Actions → update-timetable → Run workflow。
 
 ## 💡 活用例

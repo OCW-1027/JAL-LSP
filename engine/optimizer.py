@@ -12,6 +12,7 @@
 """
 
 from __future__ import annotations
+import threading
 import time as _time
 from dataclasses import dataclass, field
 from datetime import date, timedelta
@@ -19,12 +20,35 @@ from typing import Optional
 
 from .data import flights_by_origin
 from .rules import (LSP_PER_SEGMENT, fop_per_segment, safe_mct, PATTERNS)
+from .fares import match_flight
 
 
 # 모듈 레벨 운임 조회 캐시 (한 번의 검색 동안만 유효)
 _FARE_LOOKUP_CACHE: dict = {}
-# 検索ごとの設定 (search_routes が設定)
-SEARCH_CFG = {"cabin": "Y", "objective": "lsp"}
+
+# 検索ごとの設定 (search_routes が設定)。Streamlit は利用者ごとに別スレッドで動くため
+# スレッドローカルにして、同時検索で設定 (座席・目的・最新時刻) が混ざらないようにする。
+class _TLCfg(threading.local):
+    def __init__(self):
+        self.d = {"cabin": "Y", "objective": "lsp", "overlay": None, "ovcache": {}}
+
+
+_TL = _TLCfg()
+
+
+class _CfgProxy:
+    def get(self, k, default=None):
+        return _TL.d.get(k, default)
+
+    def __getitem__(self, k):
+        return _TL.d[k]
+
+    def __setitem__(self, k, v):
+        _TL.d[k] = v
+
+
+SEARCH_CFG = _CfgProxy()
+NO_PRICE = 10 ** 9
 
 
 def _to_min(hhmm: str) -> int:
@@ -48,6 +72,10 @@ class Segment:
     miles: int
     flight_min: int
     miles_est: bool = False
+    price: Optional[int] = None   # Google Flights 参考最安値
+    status: str = ""              # ok / partner / notlisted / unknown / unchecked / "" (未照会)
+    tt_dep: str = ""              # 駅探の時刻 (Google で修正された場合のみ)
+    tt_arr: str = ""
 
     @property
     def dep_min(self) -> int:
@@ -66,7 +94,9 @@ class Route:
     lsp: int = 0
     fop: int = 0
     miles: int = 0
-    price: int = 0          # 참고용 추정치 (실제 가격 아님)
+    price: Optional[int] = None   # 全区間の参考運賃合計 (不明区間があれば None)
+    price_partial: int = 0        # 判明している区間の合計
+    price_missing: int = 0        # 運賃不明の区間数
     fare_class: str = "Saver"
     score: float = 0.0
     confidence: int = 0
@@ -98,9 +128,42 @@ class Route:
 # DB 캐싱
 # =====================================================================
 
+_MISSING = object()
+
+
+def apply_overlay(f: dict, fl) -> dict:
+    """駅探の1便に Google の最新時刻・運賃を重ねた dict を返す (元の dict は変更しない)."""
+    if fl is _MISSING:
+        return {**f, "price": None, "status": "unchecked", "tt_dep": "", "tt_arr": ""}
+    rec, st = match_flight(fl, f["flight_no"], f["dep_time"])
+    if not rec:
+        return {**f, "price": None, "status": st, "tt_dep": "", "tt_arr": ""}
+    dep = rec.get("dep") or f["dep_time"]
+    arr = rec.get("arr") or f["arr_time"]
+    if _to_min(arr) < _to_min(dep):  # 念のため (日付跨ぎは国内線では無い)
+        arr = f["arr_time"]
+    changed = dep != f["dep_time"] or arr != f["arr_time"]
+    return {**f, "dep_time": dep, "arr_time": arr, "price": rec.get("price"), "status": st,
+            "tt_dep": f["dep_time"] if changed else "", "tt_arr": f["arr_time"] if changed else ""}
+
+
 def _flights_by_origin_cache(flight_date: date) -> dict[str, list[dict]]:
-    """その日に運航する便を出発空港別に (CSVから)."""
-    return flights_by_origin(flight_date)
+    """その日に運航する便を出発空港別に (CSVから)。最新時刻オーバーレイがあれば適用."""
+    base = flights_by_origin(flight_date)
+    ov = SEARCH_CFG.get("overlay")
+    if not ov:
+        return base
+    key = flight_date.isoformat()
+    cache = SEARCH_CFG["ovcache"]
+    if key in cache:
+        return cache[key]
+    out = {}
+    for o, fl in base.items():
+        lst = [apply_overlay(f, ov.get((key, o, f["destination"]), _MISSING)) for f in fl]
+        lst.sort(key=lambda x: x["dep_time"])
+        out[o] = lst
+    cache[key] = out
+    return out
 
 
 def _flight_to_segment(f: dict, flight_date: date) -> Segment:
@@ -114,6 +177,10 @@ def _flight_to_segment(f: dict, flight_date: date) -> Segment:
         miles=f["miles"],
         flight_min=60,
         miles_est=f.get("miles_est", False),
+        price=f.get("price"),
+        status=f.get("status", ""),
+        tt_dep=f.get("tt_dep", ""),
+        tt_arr=f.get("tt_arr", ""),
     )
 
 
@@ -132,6 +199,7 @@ def score_route(segments: list[Segment], fare_class: str = "Saver",
     lsp   : LSP*1000 + 空港数*10 + マイル/100
     fop   : FOP (そのまま) + 空港数
     count : セグメント数*1000 - 総所要時間(分)/10  (短時間で回数を稼ぐ)
+    cheap : LSP 1pt あたりの参考運賃が安いほど高スコア (運賃不明区間を含むルートは最下位)
     """
     overnight_cities = overnight_cities or []
     cabin = SEARCH_CFG.get("cabin", "Y")
@@ -143,7 +211,12 @@ def score_route(segments: list[Segment], fare_class: str = "Saver",
     for s in segments:
         airports.add(s.origin)
         airports.add(s.destination)
-    if objective == "fop":
+    known = [s.price for s in segments if s.price is not None]
+    missing = len(segments) - len(known)
+    total = sum(known) if not missing else None
+    if objective == "cheap":
+        score = (-(total / max(lsp, 1)) + lsp / 100) if total is not None else -NO_PRICE
+    elif objective == "fop":
         score = fop + len(airports)
     elif objective == "count":
         first, last = segments[0], segments[-1]
@@ -152,8 +225,8 @@ def score_route(segments: list[Segment], fare_class: str = "Saver",
     else:
         score = lsp * 1000 + len(airports) * 10 + miles / 100
     return Route(segments=segments, overnight_cities=overnight_cities,
-                 lsp=lsp, fop=fop, miles=miles, price=0, fare_class=fare_class,
-                 score=score, confidence=0)
+                 lsp=lsp, fop=fop, miles=miles, price=total, fare_class=fare_class,
+                 score=score, confidence=0, price_partial=sum(known), price_missing=missing)
 
 
 # =====================================================================
@@ -178,13 +251,18 @@ def _generate_chains(start_airport: str, end_airport: Optional[str],
                       start_airport와 end_airport는 자동으로 포함됨.
     """
     chains: list[list[dict]] = []
-    seen_sigs: set = set()
+    seen_sigs: dict = {}      # sig -> chains 内の index
+    cheap = SEARCH_CFG.get("objective") == "cheap"
+    priced = bool(SEARCH_CFG.get("overlay"))   # 運賃が分かるなら同じ経路は安い便の組合せを残す
+
+    def _cost(c):
+        return sum(f.get("price") or NO_PRICE for f in c)
     start_time = _time.time()
     path: list[dict] = []
 
     if min_segments == 0 and (end_airport is None or end_airport == start_airport):
         chains.append([])
-        seen_sigs.add((start_airport,))
+        seen_sigs[(start_airport,)] = 0
 
     def dfs(current_airport: str, current_time: int):
         if _time.time() - start_time > time_budget_sec:
@@ -200,8 +278,10 @@ def _generate_chains(start_airport: str, end_airport: Optional[str],
             sig = tuple([path[0]["origin"]] +
                         [f["destination"] for f in path])
             if sig not in seen_sigs:
-                seen_sigs.add(sig)
+                seen_sigs[sig] = len(chains)
                 chains.append(list(path))
+            elif priced and _cost(path) < _cost(chains[seen_sigs[sig]]):
+                chains[seen_sigs[sig]] = list(path)   # 同じ経路でより安い便の組合せ
 
         if len(path) >= max_segments:
             return
@@ -214,6 +294,9 @@ def _generate_chains(start_airport: str, end_airport: Optional[str],
         if not path and force_first_dest is not None:
             flights_to_try = [f for f in flights_to_try
                               if f["destination"] == force_first_dest]
+        if cheap:  # 運賃の分かる便だけ、安い順に試す
+            flights_to_try = sorted((f for f in flights_to_try if f.get("price")),
+                                    key=lambda f: f["price"])
 
         for f in flights_to_try:
             dep_min = _to_min(f["dep_time"])
@@ -241,7 +324,10 @@ def _generate_chains(start_airport: str, end_airport: Optional[str],
 
     dfs(start_airport, time_start_min)
 
-    chains.sort(key=lambda c: (-len(c), -sum(f["miles"] for f in c)))
+    if cheap:
+        chains.sort(key=lambda c: (_cost(c) / max(len(c), 1), -len(c)))
+    else:
+        chains.sort(key=lambda c: (-len(c), -sum(f["miles"] for f in c)))
     return chains[:top_n]
 
 
@@ -499,6 +585,7 @@ def search_routes(bases: list[str], start_date: date, end_date: date,
                   allowed_airports: Optional[list[str]] = None,
                   cabin: str = "Y",
                   objective: str = "lsp",
+                  overlay: Optional[dict] = None,
                   ) -> list[Route]:
     """기간 내 모든 출발일 검색.
 
@@ -517,6 +604,8 @@ def search_routes(bases: list[str], start_date: date, end_date: date,
     clear_fare_cache()
     SEARCH_CFG["cabin"] = cabin
     SEARCH_CFG["objective"] = objective
+    SEARCH_CFG["overlay"] = overlay
+    SEARCH_CFG["ovcache"] = {}
 
     allowed_set: Optional[set[str]] = None
     effective_bases: list[str] = list(bases)
@@ -565,9 +654,39 @@ def search_routes(bases: list[str], start_date: date, end_date: date,
         cur += timedelta(days=1)
 
     all_routes.sort(key=lambda r: -r.score)
+    if objective == "cheap":
+        all_routes = [r for r in all_routes if r.price is not None]
     if diversify:
         all_routes = _diversify_routes(all_routes, max_per_first_dest)
+    SEARCH_CFG["overlay"] = None
+    SEARCH_CFG["ovcache"] = {}
     return all_routes[:top_n]
+
+
+def revalidate(r: Route, overlay: dict, fare_class: str, cabin: str, objective: str) -> tuple[Route, bool]:
+    """表示前の最終確認: 最新時刻・運賃を重ね直し、乗継時間が足りるか再チェック.
+
+    戻り値 (新しい Route, 乗継OKか)。
+    """
+    segs = []
+    for s in r.segments:
+        key = (s.flight_date.isoformat(), s.origin, s.destination)
+        if key in overlay and s.status in ("", "unchecked"):
+            f = {"flight_no": s.flight_no, "origin": s.origin, "destination": s.destination,
+                 "dep_time": s.tt_dep or s.dep_time, "arr_time": s.tt_arr or s.arr_time,
+                 "miles": s.miles, "miles_est": s.miles_est}
+            segs.append(_flight_to_segment(apply_overlay(f, overlay[key]), s.flight_date))
+        else:
+            segs.append(s)
+    ok = True
+    for a, b in zip(segs, segs[1:]):
+        if a.flight_date == b.flight_date and b.dep_min < a.arr_min + safe_mct(a.destination):
+            ok = False
+            break
+    SEARCH_CFG["cabin"], SEARCH_CFG["objective"] = cabin, objective
+    nr = score_route(segs, fare_class, overnight_cities=r.overnight_cities)
+    nr.pattern = r.pattern
+    return nr, ok
 
 
 def route_to_dict(r: Route) -> dict:

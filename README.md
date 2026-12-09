@@ -1,7 +1,7 @@
 # JAL LSP Optimizer v2
 
 JAL国内線の乗継ルートを自動探索し、LSP (Life Status Points, 1搭乗=5pt) が多い順に提示する
-スケジュール組合せ検索ツール。**運賃は扱いません** (JALで直接確認)。
+スケジュール組合せ検索ツール。駅探の時刻表に **Google Flights の最新時刻・参考最安運賃** を便名で重ねて検索する (JALサイトにはアクセスしない)。
 
 ## v2 の変更点
 
@@ -11,13 +11,18 @@ JAL国内線の乗継ルートを自動探索し、LSP (Life Status Points, 1搭
 | 運航日 | 全便「毎日運航」と仮定 | **日付ごとの実スケジュール** (曜日運航・運休を反映) |
 | 更新 | 手動 | GitHub Actions が **毎週自動更新** → Streamlit Cloud 再デプロイ |
 | DB | SQLite + seed + CSV import | CSV をメモリ読込 (DB廃止) |
-| 運賃/予約/キャッシュ/Amadeus | あり | 削除 (意味がないため) |
+| 運賃・最新時刻 | 手入力・Amadeus | **Google Flights** から便名単位で取得。毎日 今後21日分・全路線を自動取得 + それ以降はその場で照会 |
+| 安さ優先検索 | なし | **LSP単価 (円/LSP) が安いルート** を探索 (同じ経路は安い便の組合せを採用) |
 | 区間マイル | 手入力 | JAL公式マイル表 (新路線は推定・注記) |
 
 ## 構成
 
 ```
 app.py                       Streamlit UI (日本語)
+engine/fares.py              Google Flights 取得 (fast-flights + 独自パーサー・便名で突合)
+engine/live.py               最新時刻・運賃を重ねた2段階検索 + 乗継の再チェック
+etl/fetch_google.py          毎日の全路線取得 → live-data ブランチの live.json.gz
+.github/workflows/update-live.yml  上記を毎朝 05:40 JST に実行
 engine/
   optimizer.py               チェーン探索エンジン (v1と同じアルゴリズム)
   data.py                    data/ の CSV 読込
