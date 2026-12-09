@@ -77,7 +77,7 @@ def _cached(key, fn, retries=3):
             break
         except Exception:
             if i < retries - 1:
-                time.sleep(0.7 * (i + 1))
+                time.sleep(1.2 * (i + 1))   # Google が一時的にエラーを返すことがあるので間をあける
     with _lock:
         _cache[key] = (now if result is not None else now - TTL_SEC + 120, result)
     return result
@@ -94,9 +94,18 @@ def intl_day(o: str, d: str, day: date, seat: str = "economy") -> list[dict] | N
 
 def intl_schedule(o: str, d: str, start: date, ndays: int, seat: str = "economy") -> dict[str, list[dict] | None]:
     days = [start + timedelta(days=i) for i in range(ndays)]
-    with ThreadPoolExecutor(max_workers=5) as ex:
+    with ThreadPoolExecutor(max_workers=4) as ex:
         vals = list(ex.map(lambda x: intl_day(o, d, x, seat), days))
     return {x.isoformat(): v for x, v in zip(days, vals)}
+
+
+def intl_pair_has_jal(o: str, d: str, day: date, seat: str = "economy") -> bool:
+    """都市コード検索用: この空港の組合せに JAL 直行便があるか (数日を試す)."""
+    for off in (0, 1, 3, 7):
+        r = intl_day(o, d, day + timedelta(days=off), seat)
+        if r:
+            return True
+    return False
 
 
 def intl_roundtrip(o: str, d: str, out_day: date, ret_day: date, seat: str = "economy") -> int | None:
