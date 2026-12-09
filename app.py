@@ -3,8 +3,34 @@
 データ: data/flights_by_date.csv (駅探 JAL時刻表を GitHub Actions で週次自動取得)
 """
 from datetime import date, timedelta
+import importlib
+import os
+import sys
+
 import pandas as pd
 import streamlit as st
+
+
+def _reload_changed_engine():
+    """Streamlit Cloud は git 更新後も engine/*.py の古いモジュールを持ち続けることがあるため、
+    ファイルが更新されていたら依存順に読み直す (Reboot しなくても新しいコードが動くように)."""
+    reg = getattr(sys, "_jal_engine_mtimes", None)
+    order = ["engine.rules", "engine.miles", "engine.data", "engine.fares", "engine.intl",
+             "engine.optimizer", "engine.intl_live", "engine.live"]
+    mods = [sys.modules[n] for n in order if n in sys.modules and getattr(sys.modules[n], "__file__", None)]
+    cur = {m.__name__: os.path.getmtime(m.__file__) for m in mods}
+    if reg is not None and all(reg.get(k) == v for k, v in cur.items()):
+        return
+    if reg is not None or mods:   # 初回 (登録なし) でも読み込み済みなら一度読み直す
+        for m in mods:
+            try:
+                importlib.reload(m)
+            except Exception:
+                pass
+    sys._jal_engine_mtimes = cur
+
+
+_reload_changed_engine()
 
 from engine.data import (load_meta, available_dates, airports, airport_label, reload)
 from engine.optimizer import search_routes, route_to_dict
