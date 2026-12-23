@@ -16,7 +16,7 @@ from datetime import date, timedelta
 
 from .mcpclient import Service
 
-SOURCE = Service("https://mcp.skiplagged.com/mcp", timeout=40, parallel=3)
+SOURCE = Service("https://mcp.skiplagged.com/mcp", timeout=40, parallel=2)
 SEATS = {"economy": "エコノミー", "premium": "プレミアムエコノミー", "business": "ビジネス", "first": "ファースト"}
 TTL_SEC = 3 * 3600
 _cache: dict = {}
@@ -48,7 +48,7 @@ def _search(os_: tuple, ds: tuple, day: date, seat: str, ret: date | None = None
         a["additionalDestinations"] = list(ds[1:3])
     if ret:
         a["returnDate"] = ret.isoformat()
-    return SOURCE.call("sk_flights_search", a, "flights", tries=4)["flights"]
+    return SOURCE.call("sk_flights_search", a, "flights", tries=2)["flights"]
 
 
 def _flight(f: dict, os_: tuple, ds: tuple) -> dict | None:
@@ -84,13 +84,15 @@ def intl_schedules(reqs, seat: str = "economy", deadline: float = 60) -> list[di
     """reqs = [((出発空港, …), (到着空港, …), 開始日, 日数), ...]
     → 同じ順の {日付: 便リスト(o, d つき) | None(取得できず)}。選んだ日に近い順に取得."""
     end, before = time.time() + deadline, None
-    for _ in range(2):
+    for _ in range(3):
         jobs = sorted((j, i) for i, (o, d, start, n) in enumerate(reqs) for j in range(n)
                       if not _hit(("ow", o, d, (start + timedelta(days=j)).isoformat(), seat))[0])
-        if not jobs or jobs == before or SOURCE.resting or time.time() >= end - 2:
+        while SOURCE.resting and not SOURCE.refused and time.time() < end - 2:
+            time.sleep(0.5)
+        if not jobs or jobs == before or SOURCE.refused or time.time() >= end - 2:
             break
         before = jobs
-        ex = ThreadPoolExecutor(max_workers=3)
+        ex = ThreadPoolExecutor(max_workers=2)
         futs = [ex.submit(_fetch_day, reqs[i][0], reqs[i][1], reqs[i][2] + timedelta(days=j), seat) for j, i in jobs]
         wait(futs, timeout=end - time.time())
         ex.shutdown(wait=False, cancel_futures=True)

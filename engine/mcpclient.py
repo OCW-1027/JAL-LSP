@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import random
 import re
 import threading
 import time
@@ -54,9 +55,12 @@ class Service:
         out = res.get("structuredContent") or json.loads(res["content"][0]["text"])
         return out.get("result", out) if isinstance(out.get("result", out), dict) else out
 
-    def call(self, tool: str, args: dict, list_key: str, tries: int = 3) -> dict:
-        """list_key の一覧が入った応答だけを成功とみなす."""
-        for i in range(tries):
+    def call(self, tool: str, args: dict, list_key: str, tries: int = 3, busy_tries: int = 8) -> dict:
+        """list_key の一覧が入った応答だけを成功とみなす.
+
+        「混雑中・○秒後に」の案内は失敗に数えず、案内どおり待ってから取り直す。"""
+        fails = busy = 0
+        while True:
             if self.resting:
                 raise ServiceError("resting")
             try:
@@ -67,18 +71,22 @@ class Service:
                     self._fails, self.refused = 0, False
                 return res
             except Exception as e:
+                m = re.search(r"again in (\d+) second", str(e))
+                if m and busy < busy_tries:
+                    busy += 1
+                    time.sleep(min(int(m.group(1)), 15) + random.uniform(0.3, 1.5))
+                    continue
                 code = getattr(e, "code", None)
+                fails += 1
                 with self._lock:
                     self._fails += 1
                     self.last_error = repr(e)[:200]
                     if code in (401, 403):
                         self.refused, self._until = True, time.time() + 600
                     elif code == 429:
-                        self._until = time.time() + 60
+                        self._until = time.time() + 30
                     elif self._fails >= 12:
                         self._fails, self._until = 0, time.time() + 20
-                if i == tries - 1 or code in (401, 403, 429):
+                if fails >= tries or code in (401, 403, 429):
                     raise
-                m = re.search(r"again in (\d+) second", str(e))   # 「○秒後に」と案内があれば従う
-                time.sleep(min(int(m.group(1)) + 0.5, 15) * (i + 1) if m else 0.8 * (i + 1))
-        raise ServiceError("unreachable")
+                time.sleep(0.8 * fails)

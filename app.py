@@ -691,14 +691,14 @@ with tab_route:
                            "business": "J/C/D/X/I (ビジネス)", "first": "F/A (ファースト)"}[i_seat]
             i_cls = v2.selectbox("予約クラス（FOP計算用）", cls_list, index=cls_list.index(default_cls),
                                  key=f"i_cls_{i_seat}")
-            i_cal = v3.selectbox("カレンダー", [7, 14, 30], index=1, format_func=lambda n: f"{n}日分", key="i_cal")
+            i_cal = v3.selectbox("カレンダー", [7, 14, 30], format_func=lambda n: f"{n}日分", key="i_cal")
             i_go = st.button("✈️ 便と最安カレンダーを表示", type="primary", width='stretch', key="i_go")
 
         if i_go:
             legs = [("往路", i_o, i_d, i_out)]
             if i_trip == "round" and i_ret:
                 legs.append(("復路", i_d, i_o, i_ret))
-            with st.spinner("JAL 直行便を確認中…（国際線は1日分に数秒かかります。最大1分ほど）"):
+            with st.spinner("JAL 直行便を確認中…（国際線は検索に時間がかかります。最大1分ほど）"):
                 scheds = intl_schedules([(expand(o, ICITY), expand(d, ICITY), day, i_cal)      # 複数空港も1回で検索
                                          for _, o, d, day in legs], i_seat)
                 st.session_state["i_result"] = [
