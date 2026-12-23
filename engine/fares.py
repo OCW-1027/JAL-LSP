@@ -24,7 +24,6 @@ MARKUP = 1.1285
 PAGE_MAX = 15            # 1回の検索で返る最大件数 (安い順に15件)
 CHUNK_MAX_DAYS = 7
 TTL_SEC = 3 * 3600
-TTL_FAIL_SEC = 60
 TRUNC = "__trunc__"      # 15件で打ち切られた日 (高い便が欠けている) の目印
 
 PREFIX_TO_CODES = {"JAL": ("JL", "JC", "NU", "XM"), "JTA": ("NU", "JL"), "SKY": ("BC",), "RAC": ("NU", "JL")}
@@ -94,7 +93,7 @@ def _query(o: str, d: str, start: date, end: date, hours: tuple[int, int] | None
 
 def _put(key, val):
     with _lock:
-        _cache[key] = (time.time() if val is not None else time.time() - TTL_SEC + TTL_FAIL_SEC, val)
+        _cache[key] = (time.time(), val)
 
 
 def cached(key, full: bool = False):
@@ -130,8 +129,7 @@ def _fetch_group(o: str, d: str, days: list[date], full: bool):
         for x in days:
             _put((x.isoformat(), o, d), got.get(x.isoformat(), {}))
     except Exception:
-        for x in days:
-            _put((x.isoformat(), o, d), None)
+        pass            # 失敗は記録しない (次の試行・次の検索で取り直す)
 
 
 def _groups(keys):
@@ -164,12 +162,16 @@ def fetch_many(keys, deadline: float | None = None, full: bool = False) -> dict[
     deadline (秒) を過ぎたら途中で返す。取れた分はキャッシュに残るので、次の検索は続きから。
     """
     keys = list(dict.fromkeys(keys))
-    need = [k for k in keys if not cached(k, full)[0]]
-    if need:
+    end = time.time() + (deadline if deadline is not None else 600)
+    need = None
+    for _ in range(3):                   # 一時的な失敗は残り時間のあいだ取り直す
+        before, need = need if _ else None, [k for k in keys if not cached(k, full)[0]]
+        if not need or time.time() >= end - 1 or (before is not None and len(need) == len(before)):
+            break                        # 全部取れた・時間切れ・1件も進まない (サービス停止中)
         ex = ThreadPoolExecutor(max_workers=MAX_PARALLEL)
         futs = [ex.submit(_fetch_group, o, d, days, full) for o, d, days in _groups(need)]
-        wait(futs, timeout=deadline)
-        ex.shutdown(wait=deadline is None, cancel_futures=True)
+        wait(futs, timeout=max(end - time.time(), 0.1))
+        ex.shutdown(wait=False, cancel_futures=True)
     return {k: cached(k)[1] for k in keys}
 
 

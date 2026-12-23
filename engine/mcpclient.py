@@ -1,11 +1,13 @@
 """公開検索サービス (MCP・登録不要) を呼ぶ小さなクライアント.
 
 「0件」と「取得失敗」を取り違えないよう、応答の形が想定と違えば必ず例外にする。
-相手の負担にならないよう、全利用者あわせて同時4件まで。続けて失敗したら60秒休む。
+相手の負担にならないよう、全利用者あわせて同時4件まで。続けて失敗したら少し休む。
+接続を断られた (401/403) 場合は再試行せず10分休む。
 """
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 import urllib.request
@@ -19,11 +21,13 @@ class ServiceError(RuntimeError):
 
 
 class Service:
-    def __init__(self, url: str, timeout: float = 25):
+    def __init__(self, url: str, timeout: float = 25, parallel: int = MAX_PARALLEL):
         self.url, self.timeout = url, timeout
-        self._slots = threading.BoundedSemaphore(MAX_PARALLEL)
+        self._slots = threading.BoundedSemaphore(parallel)
         self._lock = threading.Lock()
         self._fails, self._until = 0, 0.0
+        self.last_error = ""
+        self.refused = False
 
     @property
     def resting(self) -> bool:
@@ -46,7 +50,7 @@ class Service:
         msg = msg or json.loads(text)
         res = msg.get("result")
         if not res or res.get("isError"):
-            raise ServiceError("service error")
+            raise ServiceError("service error: " + str(res or msg.get("error"))[:160])
         out = res.get("structuredContent") or json.loads(res["content"][0]["text"])
         return out.get("result", out) if isinstance(out.get("result", out), dict) else out
 
@@ -60,14 +64,21 @@ class Service:
                 if res.get("error") or not isinstance(res.get(list_key), list):
                     raise ServiceError(f"unexpected response: {str(res.get('error'))[:80]}")
                 with self._lock:
-                    self._fails = 0
+                    self._fails, self.refused = 0, False
                 return res
             except Exception as e:
+                code = getattr(e, "code", None)
                 with self._lock:
                     self._fails += 1
-                    if self._fails >= 8 or getattr(e, "code", None) == 429:
-                        self._fails, self._until = 0, time.time() + 60
-                if i == tries - 1:
+                    self.last_error = repr(e)[:200]
+                    if code in (401, 403):
+                        self.refused, self._until = True, time.time() + 600
+                    elif code == 429:
+                        self._until = time.time() + 60
+                    elif self._fails >= 12:
+                        self._fails, self._until = 0, time.time() + 20
+                if i == tries - 1 or code in (401, 403, 429):
                     raise
-                time.sleep(0.8 * (i + 1))
+                m = re.search(r"again in (\d+) second", str(e))   # 「○秒後に」と案内があれば従う
+                time.sleep(min(int(m.group(1)) + 0.5, 15) * (i + 1) if m else 0.8 * (i + 1))
         raise ServiceError("unreachable")

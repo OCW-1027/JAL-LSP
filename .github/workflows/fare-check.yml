@@ -1,6 +1,6 @@
 name: fare-check
 
-# 運賃の取得元 (Kiwi.com / lastminute.com) が動いているかを毎日3区間だけ確認する。
+# 運賃の取得元 (Kiwi.com / Skiplagged) が動いているかを毎日3区間だけ確認する。
 # 失敗すると GitHub から通知メールが届く。データの書き込みはしない。
 on:
   schedule:

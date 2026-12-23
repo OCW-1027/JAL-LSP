@@ -1,7 +1,7 @@
 # JAL LSP Optimizer v2
 
 JAL国内線の乗継ルートを自動探索し、LSP (Life Status Points, 1搭乗=5pt) が多い順に提示する
-スケジュール組合せ検索ツール。駅探の時刻表に **検索時に確認した最新時刻・参考運賃** (国内線 Kiwi.com ／ 国際線 lastminute.com の公開検索サービス) を便名で重ねて検索する (JALサイトにはアクセスしない)。
+スケジュール組合せ検索ツール。駅探の時刻表に **検索時に確認した最新時刻・参考運賃** (国内線 Kiwi.com ／ 国際線 Skiplagged の公開検索サービス) を便名で重ねて検索する (JALサイトにはアクセスしない)。
 
 ## v2 の変更点
 
@@ -21,7 +21,7 @@ JAL国内線の乗継ルートを自動探索し、LSP (Life Status Points, 1搭
 app.py                       Streamlit UI (日本語)
 engine/mcpclient.py          公開検索サービスの呼び出し (同時4件まで・失敗と0件を区別)
 engine/fares.py              国内線運賃: Kiwi.com (販売価格 ÷ 1.1285 = JAL 運賃の目安・便名で突合)
-engine/intl_live.py          国際線運賃: lastminute.com (エコノミー・当日の為替で円換算)
+engine/intl_live.py          国際線運賃: Skiplagged (JAL 運航の直行便・円換算)
 engine/live.py               最新時刻・運賃を重ねた検索 + 表示ルートの最新化と乗継の再チェック
 etl/check_fares.py           取得元が動いているかの確認 (3区間)
 .github/workflows/fare-check.yml   上記を毎朝実行 (失敗すると GitHub からメール)

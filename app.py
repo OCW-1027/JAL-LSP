@@ -39,7 +39,7 @@ from engine.rules import (FARE_CLASSES, CABIN_CLASSES, STATUS_THRESHOLDS, LSP_MI
 from engine.miles import route_miles
 from engine.intl import INTL_AIRPORTS, GATEWAYS, INTL_CLASSES, FOP_RATE, intl_miles, intl_fop
 from engine.live import search_live, schedules, day_full
-from engine.intl_live import intl_schedules, intl_roundtrip, intl_lsp
+from engine.intl_live import intl_schedules, intl_roundtrip, intl_lsp, SEATS as SEATS_INTL, source_refused
 from engine.data import flights_by_origin
 
 APP_NAME = "修行ルート検索"
@@ -312,7 +312,7 @@ header[data-testid="stHeader"]{display:none;}
 
 meta_line = (f"時刻表 {dates[0]} 〜 {dates[-1]} ・ 更新 {meta.get('fetched_at', '?')} ・ {meta.get('flights', 0):,}便"
              if dates else "時刻表データ未取得")
-meta_line += " ／ 運賃は検索のたびに確認"
+meta_line += " ／ 運賃は検索のたびに最新を確認"
 st.markdown(f"""<div style="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;margin:0 0 2px 0;">
   <span style="font-size:2.1rem;font-weight:800;line-height:1.15;letter-spacing:-0.01em;">🛫 {APP_NAME}</span>
   <span style="font-size:1rem;font-weight:600;color:#555;">for JAL</span>
@@ -684,27 +684,29 @@ with tab_route:
             if i_trip == "round":
                 i_ret = w2.date_input("復路 日付", value=i_out + timedelta(days=4), min_value=i_out,
                                       max_value=today + timedelta(days=330), key="i_ret")
-            v1, v2 = st.columns(2)
+            v1, v2, v3 = st.columns(3)
+            i_seat = v1.selectbox("座席", list(SEATS_INTL), format_func=SEATS_INTL.get, key="i_seat")
             cls_list = list(INTL_CLASSES)
-            i_cls = v1.selectbox("予約クラス（FOP計算用）", cls_list, index=cls_list.index("H/K/M (エコノミー割引)"),
-                                 key="i_cls", help="運賃はエコノミーの最安値だけを表示します。")
-            i_cal = v2.selectbox("カレンダー", [30, 45, 60], format_func=lambda n: f"{n}日分", key="i_cal")
+            default_cls = {"economy": "H/K/M (エコノミー割引)", "premium": "W/R/E (プレミアムエコノミー)",
+                           "business": "J/C/D/X/I (ビジネス)", "first": "F/A (ファースト)"}[i_seat]
+            i_cls = v2.selectbox("予約クラス（FOP計算用）", cls_list, index=cls_list.index(default_cls),
+                                 key=f"i_cls_{i_seat}")
+            i_cal = v3.selectbox("カレンダー", [7, 14, 30], index=1, format_func=lambda n: f"{n}日分", key="i_cal")
             i_go = st.button("✈️ 便と最安カレンダーを表示", type="primary", width='stretch', key="i_go")
 
         if i_go:
             legs = [("往路", i_o, i_d, i_out)]
             if i_trip == "round" and i_ret:
                 legs.append(("復路", i_d, i_o, i_ret))
-            with st.spinner("JAL 直行便を確認中…（10〜40秒ほど）"):
-                code = lambda c: c.lstrip("@")          # 都市コード (TYO, SEL …) はそのまま1回で検索できる
-                scheds = intl_schedules([(code(o), code(d), day, i_cal) for _, o, d, day in legs])
-                keep = lambda v, o, d: None if v is None else [
-                    f for f in v if f["o"] in expand(o, ICITY) and f["d"] in expand(d, ICITY)]
+            with st.spinner("JAL 直行便を確認中…（国際線は1日分に数秒かかります。最大1分ほど）"):
+                scheds = intl_schedules([(expand(o, ICITY), expand(d, ICITY), day, i_cal)      # 複数空港も1回で検索
+                                         for _, o, d, day in legs], i_seat)
                 st.session_state["i_result"] = [
-                    (lab, o, d, day, {k: keep(v, o, d) for k, v in sc.items()})
-                    for (lab, o, d, day), sc in zip(legs, scheds)]
-            st.session_state["i_ctx"] = dict(cls=i_cls)
+                    (lab, o, d, day, sc) for (lab, o, d, day), sc in zip(legs, scheds)]
+            st.session_state["i_ctx"] = dict(cls=i_cls, seat=i_seat)
             st.session_state["i_sel"] = {}
+            if source_refused():
+                st.error("国際線の取得元に接続できないため、いまは運賃を表示できません（国内線は影響ありません）。")
 
         res = st.session_state.get("i_result")
         if res:
@@ -715,7 +717,6 @@ with tab_route:
                 mi, es = intl_miles(gw, ds)
                 fo = intl_fop(mi, INTL_AIRPORTS[ds][3], ic["cls"])
                 return mi, es, fo, intl_lsp(mi)
-            eco = "エコノミー" in ic["cls"] and "プレミアム" not in ic["cls"]   # 運賃はエコノミーなので FOP単価も同クラスだけ
             picks = []
             for i, (lab, o, d, day0, sched) in enumerate(res):
                 sel_iso = sel_map.get(i, day0.isoformat())
@@ -738,7 +739,7 @@ with tab_route:
                 if best:
                     bd = date.fromisoformat(best[0])
                     bf = next(f for f in sched[best[0]] if f.get("price") == best[1])
-                    bsub = f"{bd.month}/{bd.day}" + (f"・FOP単価¥{best[1] / max(meta[(bf['o'], bf['d'])][2], 1):.1f}" if eco else "")
+                    bsub = f"{bd.month}/{bd.day}・FOP単価¥{best[1] / max(meta[(bf['o'], bf['d'])][2], 1):.1f}"
                 st.markdown(kpi_html([
                     ("区間マイル", span(mv) + ("※" if est else ""), "推定" if est else "", "#f1f0ec", "#4b5563"),
                     ("FOP（片道）", span(fv), ic["cls"].split(" ")[0], "#fbf1e3", "#8a4a08"),
@@ -779,7 +780,7 @@ with tab_route:
                 st.warning("復路の日付が往路より前になっています。カレンダーで日付を選び直してください。")
             elif len(picks) == 2:
                 gw_a, ds_a = picks[0][2], picks[0][3]          # 往路の最安便の空港どうしで往復検索
-                rt = intl_roundtrip(gw_a, ds_a, picks[0][1], picks[1][1])
+                rt = intl_roundtrip(gw_a, ds_a, picks[0][1], picks[1][1], ic["seat"])
                 m_rt = meta_rt = _imeta(gw_a, ds_a)
                 fop1, lsp1, miles = m_rt[2], m_rt[3], m_rt[0]
                 ow_sum = (picks[0][0] + picks[1][0]) if picks[0][0] and picks[1][0] else None
@@ -788,13 +789,13 @@ with tab_route:
                     st.markdown(kpi_html([
                         ("往復運賃", f"¥{rt:,}" if rt else "—",
                          (f"片道×2 ¥{ow_sum // 1000:,}k" if ow_sum else ""), "#eef0fb", "#2b3a8a"),
-                        ("FOP", f"{fop1 * 2:,}", f"FOP単価¥{rt / max(fop1 * 2, 1):.1f}" if rt and eco else "", "#fbf1e3", "#8a4a08"),
+                        ("FOP", f"{fop1 * 2:,}", f"FOP単価¥{rt / max(fop1 * 2, 1):.1f}" if rt else "", "#fbf1e3", "#8a4a08"),
                         ("LSP", f"{lsp1 * 2}", f"LSP単価¥{rt // max(lsp1 * 2, 1):,}" if rt and lsp1 else "", "#e6f2f3", "#0a4f56"),
                         ("マイル", f"{miles * 2:,}", "", "#f1f0ec", "#4b5563"),
                     ]), unsafe_allow_html=True)
-                    st.caption("往復運賃 = 往復検索での最安（往復とも JAL 運航の直行便・エコノミー）。国際線は往復で買う方が片道×2 よりかなり安いことが多いです。")
-            st.caption("国際線は時刻表が無いため、lastminute.com で見つかった JAL 運航の直行便を表示しています（コードシェア便・乗継便は除外）。"
-                       "参考運賃 = 大人1名・エコノミーの lastminute.com 販売価格（税/燃油込み）を当日の為替で円換算した目安で、JAL 公式とは差があります。区間マイルは大圏距離からの推定（※）で、"
+                    st.caption("往復運賃 = 往復検索での最安（往路は JAL 運航便・往復とも直行便）。国際線は往復で買う方が片道×2 よりかなり安いことが多いです。")
+            st.caption("国際線は時刻表が無いため、Skiplagged で見つかった JAL 運航の直行便を表示しています（コードシェア便・乗継便は除外）。"
+                       "参考運賃 = 大人1名の Skiplagged 掲載価格（税/燃油込み・米ドルからの円換算）の目安で、JAL 公式とは差があります。区間マイルは大圏距離からの推定（※）で、"
                        "FOP は選んだ予約クラスで計算した参考値です。LSP は 1,000区間マイルごとに 5。購入前に必ず JAL で確認してください。")
 
 
@@ -941,7 +942,7 @@ JALのLSP (Life Status Points) を効率よく貯めるための **スケジュ�
 「この日にどんな乗継ルートが組めるか」を自動で探し、LSPが多い順に表示します。
 
 ## ⚠️ 重要な前提
-- **最新時刻と参考運賃は、検索したときに公開検索サービス（国内線: Kiwi.com ／ 国際線: lastminute.com）で確認します**（JALサイトにはアクセスしません）。
+- **最新時刻と参考運賃は、検索したときに公開検索サービス（国内線: Kiwi.com ／ 国際線: Skiplagged）で確認します**（JALサイトにはアクセスしません）。
   駅探の時刻表に便名で重ねるので、駅探の時刻が古い便も正しい時刻で乗継を判定し、間に合わないルートは除外します。
   （2026年12月16日の Google Flights 側の変更で運賃が取れなくなったため、取得元を切り替えました）
 - **参考運賃は「JAL 運賃の目安」（推定）です。** Kiwi.com の販売価格は JAL より約13%高いため、その分を差し引いて表示しています。
@@ -964,7 +965,7 @@ JALのLSP (Life Status Points) を効率よく貯めるための **スケジュ�
 - **🏙 都市コード**: 出発・到着で「東京（全空港: HND・NRT）TYO」「大阪（ITM・KIX）OSA」「札幌（CTS・OKD）SPK」「名古屋（NGO・NKM）」、
   国際線では「ソウル（ICN・GMP）」「台北（TPE・TSA）」「上海（PVG・SHA）」「北京（PEK・PKX）」を選ぶと、全空港の便をまとめて表示します（表に「区間」列）。
 - **🌏 国際線** に切り替えると、日本の空港（羽田・成田・関西・中部）発着の **JAL 運航の直行便** を同じ形で表示します。
-  運賃は lastminute.com のエコノミー最安値（円換算の目安）、予約クラスで FOP を計算。LSP は **1,000区間マイルごとに 5**。
+  座席（エコノミー〜ファースト）を選ぶとその座席の最安値（円換算の目安）、予約クラスで FOP を計算。LSP は **1,000区間マイルごとに 5**。
   往復のときは **往復検索の最安値**（片道×2 よりかなり安いことが多い）と FOP・LSP・マイルの合計を表示します。
 
 ## 🔍 検索条件
