@@ -72,10 +72,11 @@ class Segment:
     miles: int
     flight_min: int
     miles_est: bool = False
-    price: Optional[int] = None   # Google Flights 参考最安値
-    status: str = ""              # ok / partner / notlisted / unknown / unchecked / "" (未照会)
-    tt_dep: str = ""              # 駅探の時刻 (Google で修正された場合のみ)
+    price: Optional[int] = None   # 参考運賃 (JAL 運賃の目安)
+    status: str = ""              # ok / partner / saved / notlisted / more / unknown / unchecked / "" (未照会)
+    tt_dep: str = ""              # 駅探の時刻 (最新時刻で修正された場合のみ)
     tt_arr: str = ""
+    asof: str = ""                # 保存値の取得日 (status == saved のとき)
 
     @property
     def dep_min(self) -> int:
@@ -132,19 +133,22 @@ _MISSING = object()
 
 
 def apply_overlay(f: dict, fl) -> dict:
-    """駅探の1便に Google の最新時刻・運賃を重ねた dict を返す (元の dict は変更しない)."""
+    """駅探の1便に取得した時刻・運賃を重ねた dict を返す (元の dict は変更しない)."""
     if fl is _MISSING:
-        return {**f, "price": None, "status": "unchecked", "tt_dep": "", "tt_arr": ""}
+        return {**f, "price": None, "status": "unchecked", "tt_dep": "", "tt_arr": "", "asof": ""}
     rec, st = match_flight(fl, f["flight_no"], f["dep_time"])
     if not rec:
-        return {**f, "price": None, "status": st, "tt_dep": "", "tt_arr": ""}
+        return {**f, "price": None, "status": st, "tt_dep": "", "tt_arr": "", "asof": ""}
     dep = rec.get("dep") or f["dep_time"]
     arr = rec.get("arr") or f["arr_time"]
     if _to_min(arr) < _to_min(dep):  # 念のため (日付跨ぎは国内線では無い)
         arr = f["arr_time"]
+    asof = rec.get("asof", "")
+    if asof:
+        st = "saved"
     changed = dep != f["dep_time"] or arr != f["arr_time"]
     return {**f, "dep_time": dep, "arr_time": arr, "price": rec.get("price"), "status": st,
-            "tt_dep": f["dep_time"] if changed else "", "tt_arr": f["arr_time"] if changed else ""}
+            "tt_dep": f["dep_time"] if changed else "", "tt_arr": f["arr_time"] if changed else "", "asof": asof}
 
 
 def _flights_by_origin_cache(flight_date: date) -> dict[str, list[dict]]:
@@ -181,6 +185,7 @@ def _flight_to_segment(f: dict, flight_date: date) -> Segment:
         status=f.get("status", ""),
         tt_dep=f.get("tt_dep", ""),
         tt_arr=f.get("tt_arr", ""),
+        asof=f.get("asof", ""),
     )
 
 
@@ -671,7 +676,7 @@ def revalidate(r: Route, overlay: dict, fare_class: str, cabin: str, objective: 
     segs = []
     for s in r.segments:
         key = (s.flight_date.isoformat(), s.origin, s.destination)
-        if key in overlay and s.status in ("", "unchecked"):
+        if key in overlay:
             f = {"flight_no": s.flight_no, "origin": s.origin, "destination": s.destination,
                  "dep_time": s.tt_dep or s.dep_time, "arr_time": s.tt_arr or s.arr_time,
                  "miles": s.miles, "miles_est": s.miles_est}

@@ -1,0 +1,22 @@
+name: fare-check
+
+# 運賃の取得元 (Kiwi.com / lastminute.com) が動いているかを毎日3区間だけ確認する。
+# 失敗すると GitHub から通知メールが届く。データの書き込みはしない。
+on:
+  schedule:
+    - cron: "17 22 * * *"     # 毎日 07:17 JST
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python etl/check_fares.py

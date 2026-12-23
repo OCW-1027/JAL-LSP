@@ -1,39 +1,39 @@
-"""Google Flights から JAL グループ便の「最新時刻」と「参考最安運賃」を取得する。
+"""JAL グループ便の「最新時刻」と「参考運賃」を Kiwi.com の公開検索サービスから取得する。
+
+2026-12-16 に Google Flights のページ構造が変わり、検索結果がページに含まれなくなったため、
+Kiwi.com が公開している検索サービス (https://mcp.kiwi.com ・登録不要) に切り替えた。
 
 - JAL サイトには一切アクセスしない。
-- 1区間 (日付・出発・到着) = 1クエリ。Google の結果は「おすすめ」「その他」の2リストに
-  分かれているため両方を読む (fast-flights 標準パーサーは片方しか読まない)。
-- 便名 (数字部分) で駅探の時刻表と突き合わせるので、取り違えがない。
-- プロセス内 TTL キャッシュ (全ユーザー共有) で Google への問い合わせを最小化。
+- 利用者が検索したときだけ問い合わせる (全路線の一括取得はしない)。同時4件まで・3時間キャッシュ。
+- JAL/JTA/RAC/JAC・提携便 (FDA/ORC/AMX) とも JAL 便名で返るので、便名で突き合わせる。
+- Kiwi の販売価格には一定の上乗せがあるため、MARKUP で割って JAL 運賃の目安に直す
+  (12路線・64価格で検証: 1.1285 で割ると 75% が JAL の運賃段階と誤差 0.4% 以内で一致)。
 """
 from __future__ import annotations
 
-import json
 import re
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
-from datetime import date
+from concurrent.futures import ThreadPoolExecutor, wait
+from datetime import date, timedelta
 
-try:
-    import fast_flights as ff
-    from fast_flights.fetcher import fetch_flights_html
-    from selectolax.lexbor import LexborHTMLParser
-    AVAILABLE = True
-except Exception:  # ライブラリ未導入でもアプリは動く
-    ff = None
-    AVAILABLE = False
+from .data import flights_by_origin
+from .mcpclient import MAX_PARALLEL, Service
 
-# Google 上のコード: JL=JAL, NU=JTA, JC=JAC, BC=スカイマーク (JTA/SKY コードシェア)
-# 提携便 (JAL便名のコードシェア) は Google では運航会社の便名でしか出ない → 時刻で突合
-KEEP_CARRIERS = {"JL", "NU", "JC", "XM", "BC", "JH", "MZ", "OC"}
-PREFIX_TO_CODES = {"JAL": ("JL", "JC", "NU", "XM"), "JTA": ("NU", "JL"), "SKY": ("BC",), "RAC": ("JL", "NU")}
-PARTNER_CODES = ("JH", "MZ", "OC")      # FDA / 天草エアライン / ORC
+MARKUP = 1.1285
+PAGE_MAX = 15            # 1回の検索で返る最大件数 (安い順に15件)
+CHUNK_MAX_DAYS = 7
+TTL_SEC = 3 * 3600
+TTL_FAIL_SEC = 60
+TRUNC = "__trunc__"      # 15件で打ち切られた日 (高い便が欠けている) の目印
+
+PREFIX_TO_CODES = {"JAL": ("JL", "JC", "NU", "XM"), "JTA": ("NU", "JL"), "SKY": ("BC",), "RAC": ("NU", "JL")}
+PARTNER_CODES = ("JH", "MZ", "OC")      # 復元データ (Google) では提携便が運航会社の便名で入っている
 PARTNER_TOLERANCE_MIN = 15
-TTL_SEC = 30 * 60
 
 _cache: dict[tuple[str, str, str], tuple[float, dict | None]] = {}
 _lock = threading.Lock()
+KIWI = Service("https://mcp.kiwi.com/")
 
 
 def fno_key(flight_no: str) -> str:
@@ -42,99 +42,135 @@ def fno_key(flight_no: str) -> str:
     return str(int(m.group(1))) if m else str(flight_no)
 
 
-def _hhmm(v) -> str | None:
-    if not v:
-        return None
-    v = list(v) + [None, None]
-    return "%02d:%02d" % (v[0] or 0, v[1] or 0)
+def jal_estimate(kiwi_price) -> int | None:
+    """Kiwi の販売価格 → JAL 運賃の目安 (10円単位)."""
+    return int(round(kiwi_price / MARKUP, -1)) if kiwi_price else None
 
 
-def _query(day: str, o: str, d: str) -> dict[str, dict]:
-    """{'JL605': {carrier, dep, arr, price}, ...}。結果が無い日は {}。"""
-    q = ff.create_query(
-        flights=[ff.FlightQuery(date=day, from_airport=o, to_airport=d, max_stops=0)],
-        trip="one-way", language="ja", currency="JPY")
-    html = fetch_flights_html(q)
-    node = LexborHTMLParser(html).css_first(r"script.ds\:1")
-    if node is None:
-        raise RuntimeError("no data script")
-    raw = node.text().split("data:", 1)[1].rsplit(",", 1)[0]
-    if "errorHasStatus" in raw[-40:]:
-        raise RuntimeError("google returned error status")
-    data = json.loads(raw)
+def _dmy(d: date) -> str:
+    return d.strftime("%d/%m/%Y")
+
+
+def kiwi_call(args: dict) -> list[dict]:
+    """search-flight を1回呼ぶ → itineraries (失敗は例外)."""
+    return KIWI.call("search-flight", args, "itineraries")["itineraries"]
+
+
+def _day_flights(day: date, o: str, d: str) -> list[dict]:
+    return [f for f in flights_by_origin(day).get(o, []) if f["destination"] == d]
+
+
+def _airlines(day: date, o: str, d: str) -> str:
+    sky = any(f["flight_no"].startswith("SKY") for f in _day_flights(day, o, d))
+    return "JL,NU,BC" if sky else "JL,NU"
+
+
+def _query(o: str, d: str, start: date, end: date, hours: tuple[int, int] | None = None) -> tuple[dict, int]:
+    """直行便を検索 → ({日付: {'JL605': rec}}, 件数)。"""
+    args = {"flyFrom": o, "flyTo": d, "departureDate": _dmy(start), "currency": "JPY",
+            "max_sector_stopovers": 0, "select_airlines": _airlines(start, o, d), "sort": "date"}
+    if end > start:
+        args["departureDateTo"] = _dmy(end)
+    if hours:
+        args["dtime_from"], args["dtime_to"] = hours
+    its = kiwi_call(args)
     out: dict[str, dict] = {}
-    for idx in (2, 3):  # 2=おすすめ, 3=その他
-        blk = data[idx] if len(data) > idx else None
-        if not blk or not blk[0]:
+    for it in its:
+        sg = it["outbound"]["segments"]
+        if len(sg) != 1 or sg[0]["from"] != o or sg[0]["to"] != d:
             continue
-        for k in blk[0]:
-            fl = k[0]
-            if not fl or len(fl[2]) != 1:
-                continue
-            sf = fl[2][0]
-            if sf[3] != o or sf[6] != d:
-                continue
-            info = sf[22] if len(sf) > 22 and sf[22] else None
-            if not info:
-                continue
-            carrier, num = info[0], fno_key(info[1])
-            if carrier not in KEEP_CARRIERS:
-                continue
-            num = f"{carrier}{num}"
-            price = k[1][0][1] if k[1] and k[1][0] and len(k[1][0]) > 1 else None
-            rec = {"carrier": carrier, "dep": _hhmm(sf[8]), "arr": _hhmm(sf[10]), "price": price}
-            cur = out.get(num)
-            # 同じ便番号が複数 (運航会社名義と JL 名義など) → 最安を採用
-            if cur is None or (price is not None and (cur["price"] is None or price < cur["price"])):
-                out[num] = rec
-    return out
+        s = sg[0]
+        m = re.match(r"([A-Z0-9]{2})0*(\d+)$", s["flightNumber"])
+        if not m:
+            continue
+        k, p = m.group(1) + m.group(2), it.get("price")
+        rec = {"carrier": m.group(1), "dep": s["departureTime"][11:16], "arr": s["arrivalTime"][11:16],
+               "price": jal_estimate(p), "raw": int(round(p)) if p else None}
+        day = out.setdefault(s["departureTime"][:10], {})
+        if k not in day or (rec["price"] and (day[k]["price"] is None or rec["price"] < day[k]["price"])):
+            day[k] = rec
+    return out, len(its)
 
 
-def route_flights(day: str | date, o: str, d: str, retries: int = 3) -> dict[str, dict] | None:
-    """取得失敗は None。"""
-    if not AVAILABLE:
-        return None
-    day = day.isoformat() if isinstance(day, date) else str(day)
-    key = (day, o, d)
-    now = time.time()
+def _put(key, val):
+    with _lock:
+        _cache[key] = (time.time() if val is not None else time.time() - TTL_SEC + TTL_FAIL_SEC, val)
+
+
+def cached(key, full: bool = False):
+    """キャッシュにあれば (True, 値)。full=True なら打ち切られた日は無いものとして扱う."""
     with _lock:
         hit = _cache.get(key)
-        if hit and now - hit[0] < TTL_SEC:
-            return hit[1]
-    result = None
-    for i in range(retries):
-        try:
-            result = _query(day, o, d)
-            break
-        except Exception:  # 一時的な失敗が多いので少し待って再試行
-            if i < retries - 1:
-                time.sleep(0.7 * (i + 1))
-    with _lock:
-        # 失敗 (None) は 2分だけ覚えて連打を防ぐ
-        _cache[key] = (now if result is not None else now - TTL_SEC + 120, result)
-    return result
+    if not hit or time.time() - hit[0] >= TTL_SEC:
+        return False, None
+    if full and hit[1] and TRUNC in hit[1]:
+        return False, None
+    return True, hit[1]
 
 
-def fetch_many(keys, workers: int = 4, deadline: float | None = None) -> dict[tuple[str, str, str], dict | None]:
-    """keys: iterable of (day_iso, origin, dest) → {key: {便番号: rec} | None}.
+def _fetch_group(o: str, d: str, days: list[date], full: bool):
+    """連続した days をまとめて取得してキャッシュへ。15件に達したら1日ずつ (full なら時間帯も分けて) 取り直す."""
+    try:
+        got, n = _query(o, d, days[0], days[-1])
+        if n >= PAGE_MAX and len(days) > 1:
+            for x in days:
+                _fetch_group(o, d, [x], full)
+            return
+        if n >= PAGE_MAX:
+            iso = days[0].isoformat()
+            cur = got.setdefault(iso, {})
+            if full:
+                for h in ((0, 13), (13, 23)):
+                    more, _ = _query(o, d, days[0], days[0], h)
+                    for k, r in more.get(iso, {}).items():
+                        if k not in cur or (r["price"] or 9e9) < (cur[k]["price"] or 9e9):
+                            cur[k] = r
+            else:
+                cur[TRUNC] = {}
+        for x in days:
+            _put((x.isoformat(), o, d), got.get(x.isoformat(), {}))
+    except Exception:
+        for x in days:
+            _put((x.isoformat(), o, d), None)
 
-    deadline (秒) を過ぎても終わらない区間は None (未確認) として返す (画面が固まらないように)。
-    """
-    from concurrent.futures import wait
-    keys = list(dict.fromkeys(keys))
-    if not keys:
-        return {}
-    ex = ThreadPoolExecutor(max_workers=workers)
-    futs = {ex.submit(route_flights, *k): k for k in keys}
-    done, _ = wait(futs, timeout=deadline)
-    out = {k: None for k in keys}
-    for f in done:
-        try:
-            out[futs[f]] = f.result()
-        except Exception:
-            pass
-    ex.shutdown(wait=deadline is None, cancel_futures=True)
+
+def _groups(keys):
+    """(日付, 出発, 到着) を「1回の検索で15件に収まる連続日」にまとめる。渡された順を優先順とする."""
+    by: dict[tuple[str, str], list[date]] = {}
+    for x, o, d in keys:
+        by.setdefault((o, d), []).append(date.fromisoformat(x))
+    order = {k: i for i, k in enumerate(keys)}
+    out = []
+    for (o, d), days in by.items():
+        days = sorted(set(days))
+        cur: list[date] = []
+        cnt = 0
+        for x in days:
+            n = max(len(_day_flights(x, o, d)), 1)
+            if cur and (x - cur[-1] != timedelta(days=1) or cnt + n > PAGE_MAX - 2 or len(cur) >= CHUNK_MAX_DAYS):
+                out.append((o, d, cur))
+                cur, cnt = [], 0
+            cur.append(x)
+            cnt += n
+        if cur:
+            out.append((o, d, cur))
+    out.sort(key=lambda g: min(order[(x.isoformat(), g[0], g[1])] for x in g[2]))
     return out
+
+
+def fetch_many(keys, deadline: float | None = None, full: bool = False) -> dict[tuple[str, str, str], dict | None]:
+    """keys: (day_iso, origin, dest) の列 (先頭ほど優先) → {key: {便番号: rec} | None(未取得)}.
+
+    deadline (秒) を過ぎたら途中で返す。取れた分はキャッシュに残るので、次の検索は続きから。
+    """
+    keys = list(dict.fromkeys(keys))
+    need = [k for k in keys if not cached(k, full)[0]]
+    if need:
+        ex = ThreadPoolExecutor(max_workers=MAX_PARALLEL)
+        futs = [ex.submit(_fetch_group, o, d, days, full) for o, d, days in _groups(need)]
+        wait(futs, timeout=deadline)
+        ex.shutdown(wait=deadline is None, cancel_futures=True)
+    return {k: cached(k)[1] for k in keys}
 
 
 def _to_min(hhmm: str) -> int:
@@ -143,9 +179,10 @@ def _to_min(hhmm: str) -> int:
 
 
 def match_flight(fl: dict | None, flight_no: str, tt_dep: str):
-    """駅探の1便を Google の結果と突合 → (rec | None, status).
+    """駅探の1便を取得結果と突合 → (rec | None, status).
 
-    status: ok (便名一致) / partner (提携便を時刻で一致) / notlisted (Google に無い) / unknown (取得失敗)
+    status: ok (便名一致) / partner (提携便を時刻で一致) / notlisted (掲載なし) /
+            more (15件の打ち切りで未確認) / unknown (取得失敗)
     """
     if fl is None:
         return None, "unknown"
@@ -165,8 +202,4 @@ def match_flight(fl: dict | None, flight_no: str, tt_dep: str):
                 best = (diff, rec)
     if best:
         return best[1], "partner"
-    return None, "notlisted"
-
-
-def lookup(fmap: dict, day_iso: str, o: str, d: str, flight_no: str, tt_dep: str = "00:00"):
-    return match_flight(fmap.get((day_iso, o, d)), flight_no, tt_dep)
+    return None, ("more" if TRUNC in fl else "notlisted")
